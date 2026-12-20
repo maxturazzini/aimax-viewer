@@ -2,16 +2,23 @@
 
 All notable changes to the AIMax Viewer extension will be documented in this file.
 
+## [0.1.39] - 2026-12-21
+
+### Security
+
+- **Bridge edit runs are limited to the page.** Annotation Run, the Bridge's "Allow file edits" and `/__claude` with `allowEdits` no longer skip permissions: Claude reads the workspace but edits only the page the run started from and the files it loads (scripts, styles, frames, includes, data files), with no shell and no MCP servers. A page that is not a workspace file (an app shown through the proxy) can no longer start an edit run: send the request to Claude Code instead. Needs a Claude Code with `--restricted`.
+- **Pages shown in the viewer can no longer send it commands.** Only the page AIMax serves in the viewer (in the Home Panel, the artifact itself) can annotate, edit, copy or open links through the toolbar; external sites and frames embedded in a page are ignored. Edit, annotations, draw, copy, Present and links work as before.
+- **Links from a page open outside VS Code only if they are `http`, `https`, `mailto` or AIMax Viewer's own `vscode://` links.** Other schemes are refused with a warning, `obsidian://` and `tel:` included. AIMax's own `vscode://` links now open in the window where they are clicked, not in whichever window VS Code picks.
+
+---
+
 ## [0.1.38] - 2026-11-14
 
 ### Security
 
 - **The local server only accepts requests from its own pages and from the viewer.** A request with another site's `Origin`, or with a `Host` other than `127.0.0.1`/`localhost` on the server's port, is refused; CORS is granted only to the accepted origin. Pages served by AIMax, apps shown through the proxy, the toolbar and the Home Panel work as before. A page on another local port can no longer call this server directly.
 - **New setting `aimaxViewer.bridge.httpEndpoint`, off by default.** `POST /__claude` answers only where it is on, so aimax-bridge artifacts need it in their workspace settings. The toolbar's Bridge menu and annotation Run don't use it.
-- **Bridge edit runs are limited to the page.** Annotation Run, the Bridge's "Allow file edits" and `/__claude` with `allowEdits` no longer skip permissions: Claude reads the workspace but edits only the page the run started from and the files it loads (scripts, styles, frames, includes, data files), with no shell and no MCP servers. A page that is not a workspace file (an app shown through the proxy) can no longer start an edit run: send the request to Claude Code instead. Needs a Claude Code with `--restricted`.
 - **Workspace containment** is enforced in every path resolver.
-- **Pages shown in the viewer can no longer send it commands.** Only the page AIMax serves in the viewer (in the Home Panel, the artifact itself) can annotate, edit, copy or open links through the toolbar; external sites and frames embedded in a page are ignored. Edit, annotations, draw, copy, Present and links work as before.
-- **Links from a page open outside VS Code only if they are `http`, `https`, `mailto` or AIMax Viewer's own `vscode://` links.** Other schemes are refused with a warning, `obsidian://` and `tel:` included. AIMax's own `vscode://` links now open in the window where they are clicked, not in whichever window VS Code picks.
 
 ### Fixed: proxied apps that refuse to be framed
 
