@@ -64,6 +64,29 @@ response spreads `...acao`, never writes its own `Access-Control-Allow-Origin`.
 Resolved paths are checked with `isInsideFolder(abs, root)`, never a bare
 `startsWith(root)`. Test: `tests/server-guard/server-guard.test.js`.
 
+Bridge edit runs (`allowEdits`) go through `runScopedEdit`: `claude -p --restricted
+--strict-mcp-config --permission-prompts none --tools Read,Grep,Glob,Edit` plus a
+temporary `--settings` file whose only Edit rules are `editRulesFor(collectRelatedFiles(pages))`
+([bridge-scope.ts](src/bridge-scope.ts)). The pages come from the caller, never from
+the prompt: the panel's URLs, the Home Panel's file, the Referer of `/__claude`.
+Edit rules match the real path, so a symlinked folder gets both spellings. Test:
+`tests/bridge-scope/bridge-scope.test.js` (`--live` runs Claude Code for real).
+
+### The message gate
+
+`postMessage` never reaches the server, so the webview has its own gate in
+[frame-guard.ts](src/frame-guard.ts). Both panels' `message` listeners start with
+`aimaxMessageSender(event, pageWindow, pageOrigins, window.origin)`: `'page'` is
+the iframe's window while on `127.0.0.1:<port>`/`localhost:<port>` (Home Panel:
+`window` itself, the artifact shares the document), `'host'` is origin equal to the
+webview's own (how VS Code delivers `panel.webview.postMessage`), else `null`. A new
+message type goes in the branch of whoever sends it, never outside both. The
+function is injected via `.toString()` (`MESSAGE_SENDER_JS`): keep it
+self-contained. A page-supplied URL reaches `vscode.env.openExternal` only through
+`openExternalFromPage` (http/https/mailto, and `vscode://` only with this
+extension's own id as authority; those are not opened at all but handed to the
+URI handler in-process via `aimaxUriHandler`, so they stay in this window). Test: `tests/frame-guard/frame-guard.test.js`.
+
 ### Direct Save to Served Files (in-place edit mechanism)
 
 The viewer can **write edits straight back to the source file on disk** for any
@@ -124,6 +147,32 @@ future "edit a rendered artifact and persist it" feature. Three facts make it wo
      needing all-or-nothing sends one edit per call and orders them so that the
      recoverable failure comes last. Anything reading the file to build `oldText`
      must fetch it with `?aimax-raw=1` (see the rule below).
+
+### Edit mode: the page gets no input, and what Save cannot write goes to Claude
+
+- **Input guard** (`INPUT_GUARD_JS` in [annotation-client.ts](src/annotation-client.ts)).
+  While Edit is on, pointer, mouse, click, key, wheel and touch events are stopped
+  with `stopImmediatePropagation` in the capture phase on the page's `window`, so an
+  animated page (a deck, a board that advances on click) cannot react to the clicks
+  and keys of the edit. It works only because the guard is the **first script of the
+  page**: `injectAnnotationClient` puts it right after `<head>` via `injectAtStart`,
+  ahead of any listener the page registers. The client's own document/window
+  listeners for those event types must be registered with `listen(...)`, which also
+  records them with the guard: with the guard on the event never gets past `window`,
+  and the guard calls them itself. A plain `addEventListener` for one of those types
+  silently stops working in Edit mode. Element-level overlay listeners (badges) are
+  routed through `__aimaxOnClick`. `[data-aimax-chrome]` passes untouched: that is the
+  Home Panel's toolbar and panel, which share the document with the artifact.
+- **SVG text** cannot be `contenteditable`: a click on a `<text>`/`<tspan>` leaf opens
+  a floating HTML editor over it and commits through `captureLeafEdit` like any leaf.
+  Never wrap SVG text nodes in HTML spans: they are not rendered.
+- **Hand-off to Claude.** `applyTextEdits` tags refusals about *where* the text is
+  (`code: 'not-found' | 'ambiguous'`). `handleSaveEdit` turns all of them from one
+  Save into a single annotation-format request (`buildEditClaudePrompt`) sent with
+  `handleClaudeBridge('vscode', …)`, and reports `claude: [n…]` next to `applied` and
+  `failed`. The description comes from the `element` context the client attaches to
+  each `edit:save` (selector, info, complete old/new text of the element); it is never
+  used to write. Tests: `tests/save-md/edit-claude.test.js`, `tests/edit-guard.spec.ts`.
 
 ### Backups (`aimaxViewer.edit.backupBeforeSave`, default **off**)
 

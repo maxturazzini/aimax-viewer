@@ -71,7 +71,7 @@ The `print` mode has two flavors, controlled by an optional `allowEdits` boolean
 | `allowEdits` | Underlying invocation | Timeout | Use case |
 |---|---|---|---|
 | `false` (default) | `claude -p --tools "" --system-prompt "concise…" --no-session-persistence -` | 60s | Quick chat answer; cannot read or modify any file |
-| `true` | `claude -p --dangerously-skip-permissions --no-session-persistence -` | 5 min | Full agent with auto-approved permissions; can read/edit files |
+| `true` | `claude -p --restricted --tools Read,Grep,Glob,Edit …`, Edit allowed only on the calling page and the files it loads | 5 min | Reads the workspace, edits the page, its scripts, styles and includes; no shell. The page is the request's Referer: call from the artifact itself |
 
 Default to `false` for fast Q&A. Set `allowEdits: true` only when the user explicitly asked for a file change.
 

@@ -2,13 +2,41 @@
 
 All notable changes to the AIMax Viewer extension will be documented in this file.
 
-## [Unreleased]
+## [0.1.38] - 2026-11-14
 
 ### Security
 
 - **The local server only accepts requests from its own pages and from the viewer.** A request with another site's `Origin`, or with a `Host` other than `127.0.0.1`/`localhost` on the server's port, is refused; CORS is granted only to the accepted origin. Pages served by AIMax, apps shown through the proxy, the toolbar and the Home Panel work as before. A page on another local port can no longer call this server directly.
 - **New setting `aimaxViewer.bridge.httpEndpoint`, off by default.** `POST /__claude` answers only where it is on, so aimax-bridge artifacts need it in their workspace settings. The toolbar's Bridge menu and annotation Run don't use it.
-- **Workspace containment** no longer accepts a sibling folder whose name begins like the workspace's.
+- **Bridge edit runs are limited to the page.** Annotation Run, the Bridge's "Allow file edits" and `/__claude` with `allowEdits` no longer skip permissions: Claude reads the workspace but edits only the page the run started from and the files it loads (scripts, styles, frames, includes, data files), with no shell and no MCP servers. A page that is not a workspace file (an app shown through the proxy) can no longer start an edit run: send the request to Claude Code instead. Needs a Claude Code with `--restricted`.
+- **Workspace containment** is enforced in every path resolver.
+- **Pages shown in the viewer can no longer send it commands.** Only the page AIMax serves in the viewer (in the Home Panel, the artifact itself) can annotate, edit, copy or open links through the toolbar; external sites and frames embedded in a page are ignored. Edit, annotations, draw, copy, Present and links work as before.
+- **Links from a page open outside VS Code only if they are `http`, `https`, `mailto` or AIMax Viewer's own `vscode://` links.** Other schemes are refused with a warning, `obsidian://` and `tel:` included. AIMax's own `vscode://` links now open in the window where they are clicked, not in whichever window VS Code picks.
+
+### Fixed: proxied apps that refuse to be framed
+
+- **The proxy also strips `X-Frame-Options`.** It already removed the CSP (and with it `frame-ancestors`) from proxied HTML, but kept `X-Frame-Options`; since the viewer always renders pages in an iframe, an app sending `DENY` (e.g. miniMe Now on 8879) showed a blank panel. Only proxied HTML responses are affected.
+- **Root-relative assets load even when the app sends `Referrer-Policy: no-referrer`.** `/style.css` or `/api/x` from a proxied page hit AIMax's own server and are sent back through the proxy only if the Referer says which port they came from; with `no-referrer` there was none, so CSS and JS 404'd and the page rendered unstyled and inert. The proxy now strips `Referrer-Policy` from proxied HTML.
+- **App writes survive the proxy.** The Referer fallback redirects with 307 instead of 302, so a POST stays a POST with its body. And the proxy no longer drops `Origin`: when the browser sends one, it is rewritten to the upstream's own origin, so apps that check `Origin === "http://" + Host` on writes (miniMe Now) stop answering 403.
+
+### Fixed: Edit mode on pages that react to input
+
+- **With Edit on, the page receives no input.** On an animated page (a deck, a board that advances on click or on a key) the click meant to place the caret also reached the page, which moved to its next step, and the text was gone before you could type. Keys did the same. Now, while Edit is on, the viewer stops `pointerdown`, `pointerup`, `mousedown`, `mouseup`, `click`, `dblclick`, `auxclick`, `contextmenu`, `keydown`, `keyup`, `keypress`, `wheel`, `touchstart` and `touchend` in the capture phase on the page's `window`, before any listener of the page, and runs only the edit's own handlers. Default actions stay (caret, typing, selection, scrolling), except the click's: links don't navigate, buttons don't submit. Turning Edit off gives the page all its input back. Comment and draw mode are unchanged.
+- **The guard is the first script of the page.** It is injected right after `<head>` (the edit client still sits before `</body>`), so its listeners precede even capture listeners the page registers on `window` from its own `<head>`. It carries the same `data-aimax-injected` marker as the client, so `stripInjectedClients` removes it too and a round-tripped page comes back byte for byte. In the Home Panel, where the viewer's toolbar and panel share the document with the artifact, they are marked `data-aimax-chrome` and the guard lets them through. Generic by construction: the guard knows nothing about the page it protects.
+- **SVG text can be edited.** `contenteditable` does not exist in SVG, so text drawn as `<text>`/`<tspan>` (boards, diagrams, charts) had nothing a click could edit, and wrapping a bare SVG text node in an HTML `<span>` made it disappear. A click on an SVG text line now opens a small editor over it, with the caret where you clicked: Enter or clicking away applies, Esc cancels. The edit then follows the normal path (badge, Save).
+
+### Added: edits Save cannot write go to Claude Code
+
+- **When the text is not in the file, the edit is not lost.** Save writes by finding the original text in the source; on a page that builds its text at runtime (from its scripts or data files) the text is not there, and Save used to fail. Now every edit refused because its text is not in the file, or is there more than once with nothing to tell which, goes to Claude Code as a request, through the same channel and in the same format as annotations (`Modify the file … <annotation> Selector / Element <request>`): the request is pre-filled in the Claude Code panel and copied to the clipboard. All such edits of one Save become a single request.
+- **What the request says.** For each edit: the selector and description of the whole element (for an SVG line, the whole `<text>`), its complete original text and the new one, the part that changed when that is only a fragment, and the reason: not found in the HTML file, so look in the sources the page loads; or found N times, so use the selector to pick the right one.
+- **The panel says what went where.** The header counts `saved · → Claude · failed`, and a report under it stays until the next Save: what was written to the file, which edits went to Claude (old → new), what failed and why. Handed-off edits get their own badge colour and leave the queue, so saving again does not send them twice. A VS Code notification confirms the hand-off, or says that Claude Code could not be opened (the request is still on the clipboard).
+- Edits that can be written are written as before. Failures that are not about where the text is (read, write or backup errors, Move/Resize) stay failures.
+
+### Technical
+
+- `applyTextEdits` tags its refusals with `code: 'not-found' | 'ambiguous'` (and `count`); `handleSaveEdit` hands those to `buildEditClaudePrompt` and `handleClaudeBridge('vscode', …)`, answers `saveEditResult` with a `claude: [n…]` list and then `editClaudeResult`. One place for both panels.
+- The edit client sends an `element` context with each `edit:save` (`selector`, `info`, complete `oldText`/`newText`), used only to describe a hand-off, never to write.
+- Tests: `tests/edit-guard.spec.ts` (guard first in `<head>`, page input with Edit off, nothing reaching the page with Edit on while HTML and SVG editing work, input back with Edit off) and `tests/save-md/edit-claude.test.js` (the hand-off on the compiled handler, with a stubbed bridge). `edit-md.test.js` now expects the ambiguous Markdown label to go to Claude, still without touching the file.
 
 ### Fixed: presenter thumbnails, hidden slides and the audience index
 

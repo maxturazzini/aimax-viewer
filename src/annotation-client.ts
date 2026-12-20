@@ -13,10 +13,83 @@
 //     selector + the declarations to persist (the host merges them into a
 //     <style data-aimax-layout> block in the source file).
 
+// ---- Input guard: while Edit is on, the page receives no input ----
+// An animated page (a deck, a board that advances on click or on a key) keeps
+// reacting to the clicks and keys meant for the edit: the click that should
+// place the caret also moves the page to its next step, and the text is gone
+// before you can type. Stopping the event in the client's own document-level
+// listeners is too late: the page's capture listeners on `window` run first.
+//
+// So the guard is the FIRST script of the page (injectAnnotationClient puts it
+// right after <head>), and its capture listeners on window precede anything the
+// page registers. While `on`, every trusted event of these types is stopped
+// there with stopImmediatePropagation, and the guard itself calls the client
+// handlers registered through `listen` — the edit keeps working, the page sees
+// nothing. Default actions are left alone (caret, typing, selection, scrolling,
+// focus moving out of a leaf, which is what commits it) except for click, whose
+// default is the page's own action (follow a link, submit, toggle).
+//
+// Events inside `[data-aimax-chrome]` pass untouched: that is the viewer's own
+// UI when it shares a document with the page (Home Panel toolbar and panel).
+// Edit-only on purpose: comment and draw mode keep their current behaviour.
+// Generic by design — nothing here knows what kind of page it is guarding.
+export const INPUT_GUARD_JS = `
+(function() {
+    if (window.__aimaxInputGuard) return;
+    var TYPES = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'auxclick',
+        'contextmenu', 'keydown', 'keyup', 'keypress', 'wheel', 'touchstart', 'touchend'];
+    // Never preventDefault'ed, so they can stay passive and keep scrolling fast.
+    var PASSIVE = { wheel: true, touchstart: true, touchend: true };
+    var g = { on: false, handlers: {}, types: {} };
+    function inChrome(n) {
+        for (; n && n.nodeType; n = n.parentNode) {
+            if (n.nodeType === 1 && n.hasAttribute && n.hasAttribute('data-aimax-chrome')) return true;
+        }
+        return false;
+    }
+    function guard(e) {
+        // Only what the user does: events the page dispatches itself are its own business.
+        if (!g.on || !e.isTrusted) return;
+        if (inChrome(e.target)) return;
+        e.stopImmediatePropagation();
+        if (e.type === 'click' || e.type === 'auxclick') e.preventDefault();
+        var hs = (g.handlers[e.type] || []).slice();
+        for (var i = 0; i < hs.length; i++) {
+            try { hs[i].fn.call(hs[i].ctx, e); } catch (err) {
+                try { console.error('[AIMax] edit input guard:', err); } catch (_) {}
+            }
+        }
+    }
+    for (var i = 0; i < TYPES.length; i++) {
+        g.types[TYPES[i]] = true;
+        window.addEventListener(TYPES[i], guard, PASSIVE[TYPES[i]] ? { capture: true, passive: true } : true);
+    }
+    // The client registers here the document/window listeners it needs while
+    // the guard is on; they run in registration order, as they would normally.
+    g.listen = function(ctx, type, fn) {
+        (g.handlers[type] = g.handlers[type] || []).push({ ctx: ctx, fn: fn });
+    };
+    window.__aimaxInputGuard = g;
+})();
+`;
+
 export const ANNOTATION_CLIENT_JS = `
 (function() {
     if (window.__aimaxAnnotationLoaded) return;
     window.__aimaxAnnotationLoaded = true;
+
+    // Normally already installed at the top of <head>. If this page reached us
+    // some other way, install it now: later than the page's own window
+    // listeners, but still ahead of everything on document and below.
+    ${INPUT_GUARD_JS}
+    var inputGuard = window.__aimaxInputGuard || null;
+    // Register a document/window listener for a guarded event type in both
+    // places: normally (guard off) and with the guard (guard on, when the event
+    // never gets past window). Exactly one of the two fires for a given event.
+    function listen(target, type, fn, capture) {
+        target.addEventListener(type, fn, capture);
+        if (inputGuard && inputGuard.types && inputGuard.types[type]) inputGuard.listen(target, type, fn);
+    }
 
     var active = false;
     var mode = 'comment'; // 'comment' | 'edit' | 'draw'
@@ -77,6 +150,7 @@ export const ANNOTATION_CLIENT_JS = `
     var lastEditedEl = null; // most recent leaf that held the caret in text mode
 
     var SENTINEL = 'data-aimax-overlay';
+    var SVG_NS = 'http://www.w3.org/2000/svg';
 
     // Stacking band. The client's overlays sit just BELOW 2147483647, which is
     // reserved for AIMax's own chrome (toolbar + annotation panel). It matters
@@ -110,6 +184,10 @@ export const ANNOTATION_CLIENT_JS = `
         '.__aimax-badge.layout { background: var(--aimax-sel); color: var(--aimax-sel-ink); border: 1px solid var(--aimax-sel-edge); font-size: 12px; }',
         '.__aimax-badge.saved { background: #888; color: #fff; opacity: 0.6; }',
         '.__aimax-badge.failed { background: #ff5757; color: #fff; }',
+        // Handed to Claude Code: the text is not in the file, so Save could not write it.
+        '.__aimax-badge.claude { background: #d97757; color: #fff; }',
+        // Floating editor for SVG text, which cannot be contenteditable.
+        '.__aimax-svgedit-box { position: fixed; z-index: 2147483646; background: #fff; color: #111; border: 2px solid var(--aimax-edit); border-radius: 4px; padding: 2px 6px; min-height: 1.2em; max-width: 80vw; line-height: 1.25; white-space: pre-wrap; outline: none; box-shadow: 0 4px 14px rgba(0,0,0,0.3); }',
         '.__aimax-toast { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 2147483647; background: #222; color: #fff; font: 12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; padding: 8px 14px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.4); opacity: 0; transition: opacity 200ms ease-out; pointer-events: none; max-width: 480px; }',
         '.__aimax-toast.show { opacity: 1; }',
         '.__aimax-toast.error { background: #cc2222; }',
@@ -327,8 +405,43 @@ export const ANNOTATION_CLIENT_JS = `
         editOriginals.set(el, {
             oldText: oldText,
             occIndex: occurrenceIndexInDom(el, oldText),
-            outerHTML: el.outerHTML
+            outerHTML: el.outerHTML,
+            hostOld: hostText(editHost(el))
         });
+    }
+
+    // The element a person would name when describing what they edited: the
+    // leaf itself, the element around a temporary fragment span, or the whole
+    // <text> around one wrapped line (<tspan>) of an SVG text. Used only to
+    // describe the edit when it has to be handed to Claude; the write to disk
+    // still anchors on the leaf's own text.
+    function editHost(el) {
+        if (!el) return el;
+        if (el.classList && el.classList.contains('__aimax-frag') && el.parentNode && el.parentNode.nodeType === 1) {
+            return el.parentNode;
+        }
+        if (el.namespaceURI === SVG_NS && el.localName !== 'text' && el.closest) {
+            var t = el.closest('text');
+            if (t) return t;
+        }
+        return el;
+    }
+
+    // Complete text of that element. An SVG <text> wrapped into lines keeps one
+    // line per <tspan>, and textContent would glue the lines together.
+    function hostText(host) {
+        if (!host) return '';
+        if (host.namespaceURI === SVG_NS && host.localName === 'text' && host.querySelectorAll) {
+            var spans = host.querySelectorAll('tspan');
+            var parts = [];
+            for (var i = 0; i < spans.length; i++) {
+                if (hasElementChildren(spans[i])) continue;
+                var t = (spans[i].textContent || '').trim();
+                if (t) parts.push(t);
+            }
+            if (parts.length) return parts.join(' ');
+        }
+        return host.textContent || '';
     }
 
     // Snapshot a wrapper span standing in for a bare text node inside a mixed
@@ -343,7 +456,8 @@ export const ANNOTATION_CLIENT_JS = `
             oldText: oldText,
             occIndex: -1,        // text fragments aren't whole-element leaves; rely on uniqueness/outerHTML
             outerHTML: null,
-            fragment: true
+            fragment: true,
+            hostOld: hostText(editHost(span))
         });
     }
 
@@ -392,6 +506,17 @@ export const ANNOTATION_CLIENT_JS = `
             if (isOverlay(el)) continue;
             if (isNoEditZone(el)) continue;   // also covers the mixed-element branch below
             if (notesActive && !isInsideSpeakerNotes(el)) continue;
+            // SVG ignores contenteditable, and an HTML <span> wrapped into an
+            // SVG <text> is not rendered at all (the words would vanish). SVG
+            // text leaves are edited through a floating editor instead
+            // (onSvgTextClick); here they only get the hover hint.
+            if (el.namespaceURI === SVG_NS) {
+                if (isSvgTextLeaf(el) && isEditableLeaf(el)) {
+                    el.classList.add('__aimax-svgedit');
+                    editableLeaves.push(el);
+                }
+                continue;
+            }
             if (isEditableLeaf(el)) {
                 // Pure-text leaf: edit the element directly.
                 el.setAttribute('contenteditable', 'true');
@@ -416,9 +541,13 @@ export const ANNOTATION_CLIENT_JS = `
     }
 
     function disableInlineEditing() {
+        // Leaving text editing commits an open SVG editor, as blur would.
+        closeSvgEditor(true);
         for (var i = 0; i < editableLeaves.length; i++) {
             var el = editableLeaves[i];
-            if (el.classList && el.classList.contains('__aimax-frag')) {
+            if (el.classList && el.classList.contains('__aimax-svgedit')) {
+                el.classList.remove('__aimax-svgedit');
+            } else if (el.classList && el.classList.contains('__aimax-frag')) {
                 unwrapFragmentSpan(el);
             } else {
                 el.removeAttribute('contenteditable');
@@ -464,6 +593,16 @@ export const ANNOTATION_CLIENT_JS = `
             fragment: !!snap.fragment,
             saved: false
         };
+        // What the edit means at element level, for when the file does not
+        // contain the text and the host hands the change to Claude: selector
+        // and description of the whole element, its complete text before and
+        // after. Described with the ORIGINAL text, which is what Claude will
+        // be looking for in the sources.
+        var host = editHost(el);
+        var hostInfo = null;
+        try { hostInfo = getInfo(host); } catch (err) {}
+        var hostOld = (typeof snap.hostOld === 'string') ? snap.hostOld : snap.oldText;
+        if (hostInfo) hostInfo.text = hostOld.trim().slice(0, 80);
         var payload = {
             type: 'edit:save',
             n: counter,
@@ -473,7 +612,13 @@ export const ANNOTATION_CLIENT_JS = `
             occurrenceIndex: snap.occIndex,
             outerHTML: snap.outerHTML,
             href: location.href,
-            notes: notesActive
+            notes: notesActive,
+            element: {
+                selector: buildSelector(host),
+                info: hostInfo,
+                oldText: hostOld,
+                newText: hostText(host)
+            }
         };
         try { window.parent.postMessage(payload, '*'); } catch (err) {}
         // Re-baseline against what we just sent so a second edit diffs cleanly.
@@ -656,12 +801,16 @@ export const ANNOTATION_CLIENT_JS = `
         badge.style.top = (rect.top - 10) + 'px';
         // Layout badges ride the same host-side discard channel as text edits.
         var topic = (variant === 'edit' || variant === 'layout') ? 'edit:remove' : 'annot:remove';
-        badge.addEventListener('click', function(ev) {
+        var onBadgeClick = function(ev) {
             ev.preventDefault();
             ev.stopPropagation();
             removeBadge(n, variant);
             try { window.parent.postMessage({ type: topic, n: n }, '*'); } catch (err) {}
-        }, true);
+        };
+        badge.addEventListener('click', onBadgeClick, true);
+        // With the input guard on (edit mode) the click never reaches the
+        // badge: onGuardedOverlayClick finds it here and calls it instead.
+        badge.__aimaxOnClick = onBadgeClick;
         document.body.appendChild(badge);
         badges.push({ n: n, el: el, node: badge, variant: variant || 'comment', stroke: stroke || null, anchorRect: anchorRect || null });
     }
@@ -725,6 +874,12 @@ export const ANNOTATION_CLIENT_JS = `
         } else if (state === 'failed') {
             b.node.className = '__aimax-badge edit failed';
             b.node.title = 'Save failed';
+        } else if (state === 'claude') {
+            // Handed off: the request is with Claude now, so discarding the
+            // badge must not put the old words back on screen.
+            if (editByN[n]) editByN[n].saved = true;
+            b.node.className = '__aimax-badge edit claude';
+            b.node.title = 'Not in the file: sent to Claude Code';
         }
         b.node.setAttribute(SENTINEL, '1');
     }
@@ -962,7 +1117,16 @@ export const ANNOTATION_CLIENT_JS = `
     });
 
     document.addEventListener('mousemove', onMouseMove, true);
-    document.addEventListener('click', onClick, true);
+    listen(document, 'click', onClick, true);
+
+    // Overlay elements with their own click listener (the numbered badges):
+    // with the guard on the event stops at window, so route it here.
+    function onGuardedOverlayClick(e) {
+        for (var n = e.target; n && n !== document; n = n.parentNode) {
+            if (n.__aimaxOnClick) { n.__aimaxOnClick(e); return; }
+        }
+    }
+    if (inputGuard) inputGuard.listen(document, 'click', onGuardedOverlayClick);
 
     // Draw-mode pointer handlers live on the SVG overlay (only it receives
     // pointers while draw mode is active).
@@ -2086,9 +2250,9 @@ export const ANNOTATION_CLIENT_JS = `
         return true;
     }
 
-    document.addEventListener('pointerdown', onLayDown, true);
+    listen(document, 'pointerdown', onLayDown, true);
     window.addEventListener('pointermove', onLayMove, true);
-    window.addEventListener('pointerup', onLayUp, true);
+    listen(window, 'pointerup', onLayUp, true);
     window.addEventListener('pointercancel', onLayUp, true);
 
     // ---- Direct in-place editing (edit mode) ----
@@ -2173,10 +2337,125 @@ export const ANNOTATION_CLIENT_JS = `
     document.addEventListener('focusin', onEditFocusIn, true);
     document.addEventListener('focusout', onEditFocusOut, true);
     document.addEventListener('paste', onEditPaste, true);
-    document.addEventListener('keydown', onEditKeydown, true);
+    listen(document, 'keydown', onEditKeydown, true);
     // Some decks bind on keyup/keypress instead of keydown — guard those too.
-    document.addEventListener('keyup', onEditKeyGuard, true);
-    document.addEventListener('keypress', onEditKeyGuard, true);
+    listen(document, 'keyup', onEditKeyGuard, true);
+    listen(document, 'keypress', onEditKeyGuard, true);
+
+    // ---- SVG text (edit mode) ----
+    // contenteditable is an HTML attribute: on <text>/<tspan> the browser
+    // ignores it, so a page that draws its words in SVG had nothing a click
+    // could edit. A click on an SVG text leaf opens a small HTML editor over
+    // it; Enter or clicking away writes the text into the element and goes
+    // through the same capture as any other leaf (edit:save, badge, Save).
+    // Esc closes it without changes.
+    var svgEdit = null; // { el, box }
+
+    function isSvgTextLeaf(el) {
+        return !!el && el.nodeType === 1 && el.namespaceURI === SVG_NS
+            && (el.localName === 'text' || el.localName === 'tspan' || el.localName === 'textPath')
+            && !hasElementChildren(el)
+            && !!(el.textContent || '').trim();
+    }
+
+    // Character the click landed on, so the caret opens where the user
+    // pointed, as it does in an HTML leaf. -1 when the browser can't tell.
+    function svgCaretIndex(el, clientX, clientY) {
+        try {
+            var svg = el.ownerSVGElement;
+            var m = el.getScreenCTM && el.getScreenCTM();
+            if (!svg || !m) return -1;
+            var pt = svg.createSVGPoint();
+            pt.x = clientX;
+            pt.y = clientY;
+            pt = pt.matrixTransform(m.inverse());
+            var i = el.getCharNumAtPosition(pt);
+            if (i < 0) return -1;
+            var ext = el.getExtentOfChar(i);
+            return (pt.x > ext.x + ext.width / 2) ? i + 1 : i;
+        } catch (err) {
+            return -1;
+        }
+    }
+
+    function openSvgEditor(el, caretAt) {
+        closeSvgEditor(true);
+        if (!editOriginals.has(el)) snapshotLeaf(el);
+        lastEditedEl = el;
+        var r = el.getBoundingClientRect();
+        var cs = null;
+        try { cs = window.getComputedStyle(el); } catch (err) {}
+        var box = document.createElement('div');
+        box.className = '__aimax-svgedit-box';
+        box.setAttribute(SENTINEL, '1');
+        box.setAttribute('contenteditable', 'true');
+        box.setAttribute('spellcheck', 'false');
+        box.textContent = el.textContent || '';
+        // Sized on what is on screen, which after a zoom can be far from the
+        // SVG font-size — clamped so a huge or tiny label stays typeable.
+        box.style.fontSize = Math.max(12, Math.min(40, r.height * 0.75)) + 'px';
+        if (cs) {
+            box.style.fontFamily = cs.fontFamily;
+            box.style.fontWeight = cs.fontWeight;
+        }
+        box.style.left = Math.max(4, r.left - 8) + 'px';
+        box.style.top = Math.max(4, r.top - 4) + 'px';
+        box.style.minWidth = Math.max(120, Math.min(window.innerWidth * 0.8, r.width + 16)) + 'px';
+        document.body.appendChild(box);
+        svgEdit = { el: el, box: box };
+        try { box.focus(); } catch (err) {}
+        // Caret where the click was, else at the end. Never select-all: one
+        // keystroke would replace a whole sentence the user meant to fix.
+        try {
+            var tn = box.firstChild;
+            var len = tn ? tn.nodeValue.length : 0;
+            var at = (typeof caretAt === 'number' && caretAt >= 0) ? Math.min(caretAt, len) : len;
+            var range = document.createRange();
+            if (tn) { range.setStart(tn, at); } else { range.selectNodeContents(box); }
+            range.collapse(true);
+            var sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+        } catch (err) {}
+    }
+
+    function closeSvgEditor(commit) {
+        if (!svgEdit) return;
+        var s = svgEdit;
+        svgEdit = null; // first: removing the box can fire focusout again
+        var text = (s.box.textContent || '').replace(/[\\r\\n]+/g, ' ');
+        if (s.box.parentNode) s.box.parentNode.removeChild(s.box);
+        if (!commit || text === (s.el.textContent || '')) return;
+        s.el.textContent = text;
+        captureLeafEdit(s.el);
+    }
+
+    function onSvgTextClick(e) {
+        if (!active || mode !== 'edit' || layoutActive) return;
+        var t = e.target;
+        if (!isSvgTextLeaf(t) || isOverlay(t) || !isEditableLeaf(t)) return;
+        e.preventDefault();
+        openSvgEditor(t, svgCaretIndex(t, e.clientX, e.clientY));
+    }
+
+    function onSvgEditorKeydown(e) {
+        if (!svgEdit || e.target !== svgEdit.box) return;
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            closeSvgEditor(true);
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            closeSvgEditor(false);
+        }
+    }
+
+    function onSvgEditorFocusOut(e) {
+        if (svgEdit && e.target === svgEdit.box) closeSvgEditor(true);
+    }
+
+    listen(document, 'click', onSvgTextClick, true);
+    listen(document, 'keydown', onSvgEditorKeydown, true);
+    document.addEventListener('focusout', onSvgEditorFocusOut, true);
 
     // ---- Copying text out of the viewer ----
     // The selection lives in THIS document, and only this document can read it:
@@ -2193,7 +2472,7 @@ export const ANNOTATION_CLIENT_JS = `
         try { window.parent.postMessage({ command: 'copyToClipboard', text: sel }, '*'); } catch (err) {}
     }
 
-    document.addEventListener('keydown', function(e) {
+    listen(document, 'keydown', function(e) {
         if (!(e.metaKey || e.ctrlKey)) return;
         if (e.key !== 'c' && e.key !== 'C') return;
         forwardSelection();
@@ -2299,6 +2578,8 @@ export const ANNOTATION_CLIENT_JS = `
             hideInput();
             hoverTarget = null;
         }
+        // Edit on = the page gets no input; anything else gives it back.
+        if (inputGuard) inputGuard.on = active && mode === 'edit';
     }
 
     window.addEventListener('message', function(ev) {
@@ -2326,7 +2607,7 @@ export const ANNOTATION_CLIENT_JS = `
         } else if (d.type === 'edit:layout-state?') {
             layPostState();
         } else if (d.type === 'edit:result' && typeof d.n === 'number') {
-            markBadge(d.n, 'edit', d.ok ? 'saved' : 'failed');
+            markBadge(d.n, 'edit', d.state === 'claude' ? 'claude' : (d.ok ? 'saved' : 'failed'));
             if (d.toast) showToast(d.toast, d.ok ? 'success' : 'error');
         } else if (d.type === 'edit:toast') {
             showToast(d.text || '', d.level || 'info');
@@ -2348,8 +2629,28 @@ export const ANNOTATION_CLIENT_JS = `
 })();
 `;
 
+// Put a tag as early as the document allows: right after <head>, else after
+// <html>, else after the doctype, else at the very start. Early is the whole
+// point for the input guard: its window listeners must be registered before
+// any the page's own scripts add.
+export function injectAtStart(html: string, tag: string): string {
+    // `<head(\s…)?>` and not `<head[^>]*>`, which would also match <header>.
+    const m = /<head(\s[^>]*)?>/i.exec(html)
+        || /<html(\s[^>]*)?>/i.exec(html)
+        || /^\s*<!doctype[^>]*>/i.exec(html);
+    if (m) {
+        const at = m.index + m[0].length;
+        return html.slice(0, at) + tag + html.slice(at);
+    }
+    return tag + html;
+}
+
 export function injectAnnotationClient(html: string): string {
+    // Same data-aimax-injected marker as the client, so the guard is stripped
+    // with it by anything that writes a served page back to disk.
+    const guard = `<script data-aimax-injected="1">${INPUT_GUARD_JS}</script>`;
     const tag = `<script data-aimax-injected="1">${ANNOTATION_CLIENT_JS}</script>`;
+    html = injectAtStart(html, guard);
     if (/<\/body>/i.test(html)) {
         return html.replace(/<\/body>/i, tag + '</body>');
     }

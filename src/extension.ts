@@ -3,11 +3,14 @@ import { THEME_CSS } from './theme';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as http from 'http';
+import * as os from 'os';
 import { execFile, execFileSync, spawn } from 'child_process';
 import { parseMarkdown, wrapMarkdownHtml, extractFrontmatter } from './markdown-parser';
-import { ANNOTATION_CLIENT_JS, injectAnnotationClient } from './annotation-client';
+import { ANNOTATION_CLIENT_JS, INPUT_GUARD_JS, injectAnnotationClient, injectAtStart } from './annotation-client';
 import { injectLinkHandler } from './link-handler-client';
 import { checkRequest, isInsideFolder } from './server-guard';
+import { collectRelatedFiles, editRulesFor } from './bridge-scope';
+import { MESSAGE_SENDER_JS, aimaxPageOrigins, safeExternalUrl } from './frame-guard';
 import { ArtifactsTreeProvider, ArtifactsWebviewProvider, ArtifactItem, FolderConfig } from './treeview-provider';
 import { RecentsWebviewProvider } from './recents-provider';
 import { AppsManager } from './apps-manager';
@@ -16,9 +19,13 @@ import { AppsTreeProvider, AppTreeItem, DiscoveredAppTreeItem } from './apps-tre
 let browserPanel: vscode.WebviewPanel | undefined;
 const openBrowserPanels = new Map<string, vscode.WebviewPanel>();
 let homePanel: vscode.WebviewPanel | undefined;
+// The file the Home Panel is showing (scope of its Bridge edit runs).
+let homePanelFile: string | undefined;
 let httpServer: http.Server | undefined;
 let serverPort = 3124;
 let extensionContext: vscode.ExtensionContext;
+// The extension's own vscode:// handler, set in activate(). See openExternalFromPage.
+let aimaxUriHandler: ((uri: vscode.Uri) => void) | undefined;
 let treeProvider: ArtifactsTreeProvider | undefined;
 let webviewProvider: ArtifactsWebviewProvider | undefined;
 let appsManager: AppsManager | undefined;
@@ -79,7 +86,11 @@ function applyConfigToggle(key: string, value: unknown): void {
 // Run Claude Bridge action for given mode/prompt and call back with result.
 // Used by both the /__claude HTTP endpoint (proxy-injected pages and skill artifacts)
 // and the toolbar Bridge dropdown (webview chrome via postMessage).
-function handleClaudeBridge(mode: string, prompt: string, callback: (result: BridgeResult) => void, opts?: { allowEdits?: boolean; readOnly?: boolean }): void {
+// `editPages`: absolute paths of the workspace pages an edit run was started
+// from, resolved by the caller from what it knows (the panel's URL, the Home
+// Panel's file, the Referer of an HTTP call). Only they and the files they load
+// may be edited.
+function handleClaudeBridge(mode: string, prompt: string, callback: (result: BridgeResult) => void, opts?: { allowEdits?: boolean; readOnly?: boolean; editPages?: string[] }): void {
     if (!prompt) {
         callback({ ok: false, error: 'Empty prompt' });
         return;
@@ -117,11 +128,14 @@ function handleClaudeBridge(mode: string, prompt: string, callback: (result: Bri
         //   chat (default) — quick conversational answer, no tools, no file changes (~60s budget)
         //   readOnly — answers using non-mutating tools only, for artifacts that need
         //              real context (workspace files) but must never write (~3min budget)
-        //   edit (allowEdits) — full agent with auto-approved permissions (~5min budget)
-        const args = ['-p', '--no-session-persistence'];
+        //   edit (allowEdits) — reads the workspace, edits only the page it was started
+        //              from and the files that page loads (~5min budget)
         if (allowEdits) {
-            args.push('--dangerously-skip-permissions');
-        } else if (readOnly) {
+            runScopedEdit(prompt, opts?.editPages || [], workspaceFolder, callback);
+            return;
+        }
+        const args = ['-p', '--no-session-persistence'];
+        if (readOnly) {
             // Explicit allowlist. Every tool here is non-mutating: no Bash, no Edit/Write.
             args.push('--tools', '"Read,Grep,Glob,WebFetch,WebSearch"');
             // Appended rather than replacing: the default system prompt carries the
@@ -132,39 +146,7 @@ function handleClaudeBridge(mode: string, prompt: string, callback: (result: Bri
             args.push('--system-prompt', '"You are a concise assistant. Answer in 1-3 sentences. Do not modify any files; describe changes only if asked."');
         }
         args.push('-');
-        const timeoutMs = allowEdits ? 300000 : (readOnly ? 180000 : 60000);
-        const child = spawn('claude', args, {
-            cwd: workspaceFolder,
-            shell: true,
-            env: { ...process.env }
-        });
-        child.stdin.write(prompt);
-        child.stdin.end();
-        let stdout = '';
-        let stderr = '';
-        let done = false;
-        const finish = (result: BridgeResult) => {
-            if (done) return;
-            done = true;
-            clearTimeout(timeout);
-            callback(result);
-        };
-        const timeout = setTimeout(() => {
-            child.kill();
-            finish({ ok: false, mode: 'print', error: `Timeout (${timeoutMs / 1000}s)` });
-        }, timeoutMs);
-        child.stdout.on('data', (data: Buffer) => { stdout += data.toString(); });
-        child.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
-        child.on('close', (code: number | null) => {
-            if (code === 0) {
-                finish({ ok: true, mode: 'print', response: stdout });
-            } else {
-                finish({ ok: false, mode: 'print', error: stderr || `Exit code ${code}` });
-            }
-        });
-        child.on('error', (err: Error) => {
-            finish({ ok: false, mode: 'print', error: err.message });
-        });
+        runClaudePrint(args, prompt, readOnly ? 180000 : 60000, workspaceFolder, callback);
         return;
     }
 
@@ -174,6 +156,119 @@ function handleClaudeBridge(mode: string, prompt: string, callback: (result: Bri
     }
 
     callback({ ok: false, error: 'Unknown mode: ' + mode });
+}
+
+// Runs `claude -p` with `input` on stdin and reports stdout, stderr or timeout.
+function runClaudePrint(args: string[], input: string, timeoutMs: number, cwd: string | undefined, callback: (result: BridgeResult) => void): void {
+    const child = spawn('claude', args, {
+        cwd,
+        shell: true,
+        env: { ...process.env }
+    });
+    child.stdin.write(input);
+    child.stdin.end();
+    let stdout = '';
+    let stderr = '';
+    let done = false;
+    const finish = (result: BridgeResult) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timeout);
+        callback(result);
+    };
+    const timeout = setTimeout(() => {
+        child.kill();
+        finish({ ok: false, mode: 'print', error: `Timeout (${timeoutMs / 1000}s)` });
+    }, timeoutMs);
+    child.stdout.on('data', (data: Buffer) => { stdout += data.toString(); });
+    child.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
+    child.on('close', (code: number | null) => {
+        if (code === 0) {
+            finish({ ok: true, mode: 'print', response: stdout });
+        } else {
+            finish({ ok: false, mode: 'print', error: stderr || `Exit code ${code}` });
+        }
+    });
+    child.on('error', (err: Error) => {
+        finish({ ok: false, mode: 'print', error: err.message });
+    });
+}
+
+// The edit flavor of the print bridge. Claude gets Read, Grep, Glob and Edit,
+// and Edit is pre-approved only on the pages the run was started from and the
+// files they load (bridge-scope.ts), through a settings file of our own:
+// --restricted ignores the user's and project's settings, so no allow rule from
+// there widens the list; --permission-prompts none refuses anything not
+// pre-approved instead of waiting for a prompt nobody can answer;
+// --strict-mcp-config loads no MCP server.
+function runScopedEdit(prompt: string, pages: string[], workspaceFolder: string | undefined, callback: (result: BridgeResult) => void): void {
+    const files = workspaceFolder ? collectRelatedFiles(pages, workspaceFolder) : [];
+    if (!workspaceFolder || !files.length) {
+        callback({ ok: false, mode: 'print', error: 'Edits run only on a page served from this workspace. For this page, send the request to Claude Code instead.' });
+        return;
+    }
+    claudeSupportsScopedEdits().then((supported) => {
+        if (!supported) {
+            callback({ ok: false, mode: 'print', error: 'This Claude Code cannot limit edits to the page (it needs --restricted and --permission-prompts): update it, or send the request to Claude Code instead.' });
+            return;
+        }
+        let dir: string;
+        try {
+            dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aimax-bridge-'));
+            fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
+                permissions: { allow: ['Read', 'Grep', 'Glob', ...editRulesFor(files)] }
+            }));
+        } catch (err) {
+            callback({ ok: false, mode: 'print', error: 'Could not prepare the edit run: ' + ((err as Error).message || String(err)) });
+            return;
+        }
+        const list = files.map(f => '- ' + path.relative(workspaceFolder, f)).join('\n');
+        const input = 'You can edit only these files; any other write will be refused, and there is no shell:\n' + list + '\n\n' + prompt;
+        const args = [
+            '-p', '--no-session-persistence',
+            '--restricted', '--strict-mcp-config', '--permission-prompts', 'none',
+            '--tools', '"Read,Grep,Glob,Edit"',
+            '--settings', '"' + path.join(dir, 'settings.json') + '"',
+            '-'
+        ];
+        runClaudePrint(args, input, 300000, workspaceFolder, (result) => {
+            try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp dir */ }
+            callback(result);
+        });
+    });
+}
+
+// Whether the installed Claude Code has the flags runScopedEdit relies on. A
+// CLI without them would reject the call; one that ignored them would run
+// unscoped. Asked once per session; a negative answer is not kept, since
+// Claude Code may be installed or updated while the window stays open.
+let scopedEditSupport: Promise<boolean> | undefined;
+function claudeSupportsScopedEdits(): Promise<boolean> {
+    if (!scopedEditSupport) {
+        scopedEditSupport = new Promise<boolean>((resolve) => {
+            let out = '';
+            const child = spawn('claude', ['--help'], { shell: true, env: { ...process.env } });
+            const timer = setTimeout(() => { child.kill(); resolve(false); }, 15000);
+            child.stdout.on('data', (d: Buffer) => { out += d.toString(); });
+            child.on('close', () => { clearTimeout(timer); resolve(out.includes('--restricted') && out.includes('--permission-prompts')); });
+            child.on('error', () => { clearTimeout(timer); resolve(false); });
+        });
+        scopedEditSupport.then((ok) => { if (!ok) scopedEditSupport = undefined; });
+    }
+    return scopedEditSupport;
+}
+
+// Workspace files behind the page URLs an edit run names. Only pages this
+// server serves from the workspace (.html, .md) count.
+function bridgePagesFromUrls(urls: unknown): string[] {
+    if (!Array.isArray(urls)) return [];
+    const out: string[] = [];
+    for (const u of urls.slice(0, 10)) {
+        if (typeof u !== 'string') continue;
+        const target = urlToWorkspacePath(u) || mdUrlToWorkspacePath(u);
+        if (target) out.push(target.absolute);
+    }
+    return out;
 }
 
 
@@ -846,8 +941,12 @@ Reply to me in language: ${userLang} (IETF BCP 47 tag).`;
         }
     });
 
-    // URI handler for vscode:// links
-    const uriHandler = vscode.window.registerUriHandler({
+    // URI handler for vscode:// links. Also kept in `aimaxUriHandler`, so that a
+    // vscode://<this extension>/… link clicked inside the viewer runs here, in
+    // this window, instead of going out to the OS and back (see
+    // openExternalFromPage): with several windows open, VS Code hands a link
+    // coming from the OS to whichever window it picks.
+    const handlerImpl: vscode.UriHandler = {
         handleUri(uri: vscode.Uri) {
             if (uri.path === '/openBrowser') {
                 // Two accepted forms:
@@ -878,7 +977,9 @@ Reply to me in language: ${userLang} (IETF BCP 47 tag).`;
                 vscode.commands.executeCommand('aimaxViewer.openClaudeCode');
             }
         }
-    });
+    };
+    const uriHandler = vscode.window.registerUriHandler(handlerImpl);
+    aimaxUriHandler = (uri) => handlerImpl.handleUri(uri);
 
     // Register Useful Links webview
     const linksProvider: vscode.WebviewViewProvider = {
@@ -963,6 +1064,8 @@ function urlToWorkspacePath(url: string): { absolute: string; relative: string }
         if (!p.toLowerCase().endsWith('.html')) return null;
         const rel = decodeURIComponent(p).replace(/^\/+/, '');
         const abs = path.join(ws, rel);
+        // An encoded slash (..%2F) survives URL parsing and decodes into "../".
+        if (!isInsideFolder(abs, ws)) return null;
         if (!fs.existsSync(abs)) return null;
         return { absolute: abs, relative: rel };
     } catch {
@@ -1018,6 +1121,7 @@ function mdUrlToWorkspacePath(url: string): { absolute: string; relative: string
         if (!/\.(md|markdown)$/i.test(p)) return null;
         const rel = decodeURIComponent(p).replace(/^\/+/, '');
         const abs = path.join(ws, rel);
+        if (!isInsideFolder(abs, ws)) return null;
         if (!fs.existsSync(abs)) return null;
         return { absolute: abs, relative: rel };
     } catch {
@@ -1095,8 +1199,24 @@ interface TextEditRequest {
     selector?: string;
     occurrenceIndex?: number;  // 0-based position of the element among same-text DOM siblings
     outerHTML?: string;        // full opening tag + text + closing tag (stronger anchor)
+    // The edit at element level, filled in by the edit client. Never used to
+    // write; only to describe the change when it has to go to Claude instead.
+    element?: EditElementContext;
 }
-interface EditOutcome { applied: number[]; failed: { n: number; reason: string }[]; }
+interface EditElementContext {
+    selector?: string;
+    info?: { tag?: string; width?: number; height?: number; color?: string; font?: string; text?: string };
+    oldText?: string;          // complete text of the element before the edit
+    newText?: string;          // ... and after
+}
+// `code` tells the two refusals that are about WHERE the text is (so someone
+// who can read the page's other sources may still apply the edit) from the
+// ones that are about the file or the payload.
+type EditFailCode = 'not-found' | 'ambiguous';
+interface EditOutcome {
+    applied: number[];
+    failed: { n: number; reason: string; code?: EditFailCode; count?: number }[];
+}
 
 // Find every starting offset of `needle` in `hay`. Empty needle returns [].
 function findAllOffsets(hay: string, needle: string): number[] {
@@ -1156,7 +1276,7 @@ function applyTextEdits(absolutePath: string, edits: TextEditRequest[]): EditOut
             continue;
         }
         if (positions.length === 0) {
-            out.failed.push({ n: e.n, reason: 'Text not found in source (file changed externally?)' });
+            out.failed.push({ n: e.n, reason: 'Text not found in source (file changed externally?)', code: 'not-found' });
             continue;
         }
 
@@ -1187,7 +1307,9 @@ function applyTextEdits(absolutePath: string, edits: TextEditRequest[]): EditOut
 
         out.failed.push({
             n: e.n,
-            reason: `Ambiguous: text appears ${positions.length} times and disambiguators didn't resolve — edit manually`
+            reason: `Ambiguous: text appears ${positions.length} times and disambiguators didn't resolve — edit manually`,
+            code: 'ambiguous',
+            count: positions.length
         });
     }
     if (out.applied.length > 0) {
@@ -1557,6 +1679,60 @@ function handleRestore(message: any, panel: vscode.WebviewPanel | undefined): vo
     });
 }
 
+// Describe an element the way the annotation prompt does ("Element: ..."), so
+// a hand-off reads exactly like an annotation the user could have written.
+function describeEditElement(info: EditElementContext['info']): string {
+    if (!info || !info.tag) return '';
+    const dim = (info.width || 0) + 'x' + (info.height || 0);
+    return '<' + info.tag + '>' + (info.text ? ' "' + info.text + '"' : '') +
+        ' (' + dim + (info.color ? ', color ' + info.color : '') +
+        (info.font ? ', font ' + info.font : '') + ')';
+}
+
+interface EditHandoff { edit: TextEditRequest; code: EditFailCode; count?: number; }
+
+// The text edits Save could not write because the text is not where the file
+// can show it: not in the file at all (the page builds it at runtime, from its
+// scripts or data) or there more than once with nothing to tell which. Rather
+// than drop them, they become ONE request to Claude Code, in the same format
+// and through the same channel as annotations ("Modify the file … <annotation>
+// … <request>"), so whoever reads it can find the source the page loads.
+function buildEditClaudePrompt(href: string, relative: string, kind: 'html' | 'md', items: EditHandoff[]): string {
+    const fileKind = kind === 'md' ? 'Markdown file' : 'HTML file';
+    const lines = [
+        'Modify the file ' + href + '.',
+        'Apply each <request> below to its element (use Selector first, fall back to the Element description). Do not change anything else.',
+        ''
+    ];
+    items.forEach((it, i) => {
+        const e = it.edit;
+        const el = e.element || {};
+        const fullOld = (typeof el.oldText === 'string' && el.oldText.trim()) ? el.oldText : e.oldText;
+        const fullNew = (typeof el.newText === 'string' && el.newText.trim()) ? el.newText : e.newText;
+        lines.push('<annotation n="' + (i + 1) + '">');
+        lines.push('Selector: ' + (el.selector || e.selector || '(not available)'));
+        const meta = describeEditElement(el.info);
+        if (meta) lines.push('Element: ' + meta);
+        lines.push('<request>Change the text of this element.');
+        lines.push('Original text (complete): ' + JSON.stringify(fullOld));
+        lines.push('New text: ' + JSON.stringify(fullNew));
+        if (fullOld !== e.oldText || fullNew !== e.newText) {
+            lines.push('The part that changed: ' + JSON.stringify(e.oldText) + ' becomes ' + JSON.stringify(e.newText));
+        }
+        if (it.code === 'not-found') {
+            lines.push(kind === 'md'
+                ? 'The original text was not found in the ' + fileKind + ' (' + relative + '): look for it in the file, which may have changed since the page was opened, and in anything the page loads.'
+                : 'The original text was not found in the ' + fileKind + ' (' + relative + '): the page generates it at runtime, so look for it in the sources the page loads (its scripts and data files) and change it there.');
+        } else {
+            lines.push('The original text appears ' + (it.count || 'several') + ' times in the ' + fileKind + ' (' + relative + ') and the viewer could not tell which occurrence is this element: use the Selector and the Element description to find the right one, and change only that one.');
+        }
+        lines.push('</request>');
+        lines.push('</annotation>');
+        lines.push('');
+    });
+    return lines.join('\n');
+}
+
 function handleSaveEdit(message: any, panel: vscode.WebviewPanel | undefined): void {
     if (!panel) return;
     const target = resolveEditTarget(message);
@@ -1617,7 +1793,37 @@ function handleSaveEdit(message: any, panel: vscode.WebviewPanel | undefined): v
             outcome.failed.push(...layoutOutcome.failed);
         }
     }
-    panel.webview.postMessage({ command: 'saveEditResult', ...outcome });
+
+    // Text edits refused for WHERE the text is go to Claude instead of being
+    // lost; every other refusal (read/write/backup errors, layout) stays a
+    // failure. The original edits are used, not the stripped md copies, so the
+    // element context survives.
+    const byN = new Map(edits.map(e => [e.n, e] as [number, TextEditRequest]));
+    const handoff: EditHandoff[] = [];
+    outcome.failed = outcome.failed.filter(f => {
+        const e = byN.get(f.n);
+        if (!e || (f.code !== 'not-found' && f.code !== 'ambiguous')) return true;
+        handoff.push({ edit: e, code: f.code, count: f.count });
+        return false;
+    });
+    const claude = handoff.map(h => h.edit.n);
+    panel.webview.postMessage({ command: 'saveEditResult', ...outcome, claude });
+    if (!handoff.length) return;
+
+    const href = String(message.url || message.filePath || target.relative);
+    const name = path.basename(target.absolute);
+    const prompt = buildEditClaudePrompt(href, target.relative, target.kind, handoff);
+    handleClaudeBridge('vscode', prompt, (result) => {
+        panel.webview.postMessage({ command: 'editClaudeResult', ns: claude, ok: !!result.ok, error: result.error });
+        const what = claude.length === 1 ? '1 edit' : claude.length + ' edits';
+        if (result.ok) {
+            vscode.window.showInformationMessage('AIMax: ' + what + ' could not be written to ' + name +
+                ' (text not in the file, or not unique) and went to Claude Code as a request. It is pre-filled in the Claude Code panel and on the clipboard.');
+        } else {
+            vscode.window.showErrorMessage('AIMax: ' + what + ' could not be written to ' + name +
+                ' and could not be sent to Claude Code (' + (result.error || 'unknown error') + '). The request is on the clipboard.');
+        }
+    });
 }
 
 // Canonical Claude Bridge snippet lives in the aimax-bridge skill on GitHub.
@@ -1894,6 +2100,35 @@ function openInBrowser(url: string, customTitle?: string) {
     browserPanel.webview.html = getBrowserHtml(url, pageTitle, faviconUri, showDropdown);
     }
 
+// The way a URL that came from a page reaches vscode.env.openExternal, which
+// hands it to the OS and so to whatever app claims the scheme: http, https,
+// mailto, and vscode:// for this extension's own URI handler (frame-guard.ts).
+// A refusal is said, not swallowed — a click that does nothing and tells no one
+// is the worse failure.
+//
+// A vscode:// link to this extension does not go out at all: it is handed to
+// the URI handler directly, so it opens in the window where it was clicked.
+// Through the OS, VS Code would deliver it to whichever window it picks, and
+// with several windows open that is often another workspace.
+function openExternalFromPage(url: unknown): void {
+    const safe = safeExternalUrl(url, extensionContext?.extension?.id);
+    if (safe) {
+        const uri = vscode.Uri.parse(safe);
+        if (uri.scheme === 'vscode' && aimaxUriHandler) {
+            aimaxUriHandler(uri);
+        } else {
+            vscode.env.openExternal(uri);
+        }
+        return;
+    }
+    let scheme = '';
+    try { scheme = new URL(String(url)).protocol; } catch { /* not a URL at all */ }
+    vscode.window.showWarningMessage(
+        `AIMax: not opening ${scheme ? 'a ' + scheme + ' link' : 'this link'} from the page. ` +
+        'Only http, https, mailto and AIMax Viewer\'s own vscode:// links are opened outside the viewer.'
+    );
+}
+
 // Both browser panels speak the same protocol: the multi-tab one created per URL
 // and the single-tab one reused in `browserPanel`. For a while they spoke it in
 // two copies of the same forty-line if/else, and the copies were only *nearly*
@@ -1909,7 +2144,7 @@ function handleBrowserPanelMessage(message: any, getPanel: () => vscode.WebviewP
     if (message.command === 'copyToClipboard') {
         vscode.env.clipboard.writeText(message.text || '');
     } else if (message.command === 'openExternal' && message.url) {
-        vscode.env.openExternal(vscode.Uri.parse(message.url));
+        openExternalFromPage(message.url);
     } else if (message.command === 'openInBrowser' && message.url) {
         openInBrowser(message.url);
     } else if (message.command === 'updateTitle' && message.title) {
@@ -1947,7 +2182,7 @@ function handleBrowserPanelMessage(message: any, getPanel: () => vscode.WebviewP
             if (p) {
                 p.webview.postMessage({ command: 'bridgeResult', ...result });
             }
-        }, { allowEdits: !!message.allowEdits });
+        }, { allowEdits: !!message.allowEdits, editPages: message.allowEdits ? bridgePagesFromUrls(message.pages) : [] });
     } else if (message.command === 'saveEdit') {
         handleSaveEdit(message, panel);
     } else if (message.command === 'updateConfig' && message.key) {
@@ -2597,7 +2832,7 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
             <button class="bridge-close" onclick="aimaxBridgeToggle()" title="Close">&times;</button>
         </div>
         <textarea id="bridgePrompt" placeholder="Ask Claude about this page..."></textarea>
-        <label class="bridge-allow-edits" title="Allow Claude to read and modify files (skips permission prompts).&#10;Off: quick chat answer, no file changes (60s budget).&#10;On: full agent with auto-approved edits (5min budget).">
+        <label class="bridge-allow-edits" title="Allow Claude to modify this page and the files it loads.&#10;Off: quick chat answer, no file changes (60s budget).&#10;On: agent that reads the workspace and edits only this page, its scripts, styles and includes; no shell (5min budget).">
             <input type="checkbox" id="bridgeAllowEdits" />
             <span>Allow file edits</span>
         </label>
@@ -3328,6 +3563,7 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
         function triggerSave() {
             if (pendingEdits.length === 0 && pendingLayout.length === 0) return;
             saveBtn.disabled = true;
+            showSaveReport('');
             vscode.postMessage({
                 command: 'saveEdit',
                 url: currentUrl,
@@ -3337,7 +3573,8 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
                     newText: e.newText,
                     selector: e.selector,
                     occurrenceIndex: e.occurrenceIndex,
-                    outerHTML: e.outerHTML
+                    outerHTML: e.outerHTML,
+                    element: e.element
                 })),
                 layout: pendingLayout.map(l => ({
                     n: l.n,
@@ -3347,26 +3584,69 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
             });
         }
 
+        // What a Save did, said in the panel and left there until the next
+        // Save: written to the file, handed to Claude, or failed. The count in
+        // the header goes back to the mode name after a moment, this stays.
+        function showSaveReport(text) {
+            const box = document.getElementById('annotResponse');
+            if (!box) return;
+            box.textContent = text;
+            box.style.display = text ? 'block' : 'none';
+        }
+
+        function saveReportText(applied, claude, failed, edits) {
+            const out = [];
+            const quote = (t) => '"' + String(t || '').trim().slice(0, 60) + (String(t || '').trim().length > 60 ? '…' : '') + '"';
+            if (applied.length) out.push('Saved to the file: ' + applied.length + (applied.length === 1 ? ' edit.' : ' edits.'));
+            if (claude.length) {
+                out.push('Sent to Claude Code: ' + claude.length + (claude.length === 1 ? ' edit' : ' edits') +
+                    ' whose text is not in the file (generated by the page) or not unique. One request, pre-filled in the Claude Code panel and on the clipboard:');
+                claude.forEach(n => {
+                    const e = edits.find(x => x.n === n);
+                    if (e) out.push('  ' + quote(e.oldText) + ' → ' + quote(e.newText));
+                });
+            }
+            if (failed.length) {
+                out.push('Not saved: ' + failed.length + (failed.length === 1 ? ' change.' : ' changes.'));
+                failed.forEach(f => out.push('  ' + f.reason));
+            }
+            return out.join('\\n');
+        }
+
         function applySaveResult(payload) {
             const applied = payload.applied || [];
             const failed = payload.failed || [];
+            const claude = payload.claude || [];
+            const sentEdits = pendingEdits.slice();
             applied.forEach(n => {
                 try { frame.contentWindow.postMessage({ type: 'edit:result', n: n, ok: true }, '*'); } catch (e) {}
+            });
+            claude.forEach(n => {
+                try { frame.contentWindow.postMessage({ type: 'edit:result', n: n, ok: false, state: 'claude', toast: 'Not in the file: sent to Claude Code' }, '*'); } catch (e) {}
             });
             failed.forEach(f => {
                 try { frame.contentWindow.postMessage({ type: 'edit:result', n: f.n, ok: false, toast: f.reason }, '*'); } catch (e) {}
             });
-            pendingEdits = pendingEdits.filter(e => !applied.includes(e.n));
+            // Handed-off edits leave the queue too: saving again must not send
+            // the same request twice.
+            pendingEdits = pendingEdits.filter(e => !applied.includes(e.n) && !claude.includes(e.n));
             pendingLayout = pendingLayout.filter(l => !applied.includes(l.n));
             updateSaveUI();
             const orig = annotCount.dataset.origText || annotCount.textContent;
             annotCount.dataset.origText = '';
-            if (failed.length === 0) {
-                annotCount.textContent = '✓ ' + applied.length + ' saved';
-            } else {
-                annotCount.textContent = applied.length + ' saved · ' + failed.length + ' failed';
-            }
+            const parts = [(failed.length === 0 && claude.length === 0 ? '✓ ' : '') + applied.length + ' saved'];
+            if (claude.length) parts.push(claude.length + ' → Claude');
+            if (failed.length) parts.push(failed.length + ' failed');
+            annotCount.textContent = parts.join(' · ');
+            showSaveReport(saveReportText(applied, claude, failed, sentEdits));
             setTimeout(() => { syncToggleUI(); }, 1800);
+        }
+
+        function applyEditClaudeResult(payload) {
+            if (payload.ok) return;
+            const box = document.getElementById('annotResponse');
+            const prev = box ? box.textContent : '';
+            showSaveReport((prev ? prev + '\\n' : '') + 'Could not open Claude Code: ' + (payload.error || 'unknown error') + '. The request is on the clipboard: paste it into Claude Code.');
         }
 
         // Enable Edit toggle when the current URL is an AIMax-served .html or .md
@@ -3611,7 +3891,12 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
             annotCount.dataset.origText = orig;
             annotCount.textContent = 'Running agent (up to 5 min)…';
             // Annotations always run in edit mode — their purpose is to apply changes.
-            vscode.postMessage({ command: 'claudeBridge', mode: 'print', prompt: text, allowEdits: true });
+            // The pages they were made on are the scope of the edit (the host
+            // resolves them to workspace files and adds what those files load).
+            const pages = [];
+            annotations.forEach(a => { if (a.href && pages.indexOf(a.href) < 0) pages.push(a.href); });
+            if (currentUrl && pages.indexOf(currentUrl) < 0) pages.push(currentUrl);
+            vscode.postMessage({ command: 'claudeBridge', mode: 'print', prompt: text, allowEdits: true, pages: pages });
         }
 
         function annotRefresh() {
@@ -3660,7 +3945,7 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
                 status.textContent = 'Sent!';
             }
             if (respBox) respBox.style.display = 'none';
-            vscode.postMessage({ command: 'claudeBridge', mode: mode, prompt: fullPrompt, allowEdits: allowEdits });
+            vscode.postMessage({ command: 'claudeBridge', mode: mode, prompt: fullPrompt, allowEdits: allowEdits, pages: [currentUrl] });
         }
         function aimaxBridgeOnResult(result) {
             // If a >Run from the annotation panel is pending, route the inline
@@ -3730,8 +4015,29 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
             renderAnnotations();
         }
 
+        // Who may talk to this listener (frame-guard.ts): the page in the iframe,
+        // only while it is on this server's origin, where the injected client
+        // lives; and the extension, for its results. An external site shown in
+        // the frame, or a frame nested inside a page, gets null and is ignored.
+        ${MESSAGE_SENDER_JS}
+        const AIMAX_PAGE_ORIGINS = ${JSON.stringify(aimaxPageOrigins(serverPort))};
+
         // Listen for metadata, clipboard requests, and annotations from iframe content
         window.addEventListener('message', (event) => {
+            const from = aimaxMessageSender(event, frame.contentWindow, AIMAX_PAGE_ORIGINS, window.origin);
+            if (from === 'host') {
+                if (event.data?.command === 'bridgeResult') {
+                    aimaxBridgeOnResult(event.data);
+                } else if (event.data?.command === 'reloadFrame') {
+                    reload();
+                } else if (event.data?.command === 'saveEditResult') {
+                    applySaveResult(event.data);
+                } else if (event.data?.command === 'editClaudeResult') {
+                    applyEditClaudeResult(event.data);
+                }
+                return;
+            }
+            if (from !== 'page') return;
             if (event.data?.type === 'aimaxMetadata' && event.data.metadata) {
                 console.log('[AIMax] Received metadata via postMessage:', event.data.metadata);
                 updateInfoTooltip(currentUrl, event.data.metadata);
@@ -3752,7 +4058,8 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
                     occurrenceIndex: event.data.occurrenceIndex,
                     outerHTML: event.data.outerHTML,
                     href: event.data.href,
-                    notes: !!event.data.notes
+                    notes: !!event.data.notes,
+                    element: event.data.element
                 });
                 updateSaveUI();
             } else if (event.data?.type === 'edit:notes-state') {
@@ -3783,12 +4090,6 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
                 pendingEdits = pendingEdits.filter(e => e.n !== event.data.n);
                 pendingLayout = pendingLayout.filter(l => l.n !== event.data.n);
                 updateSaveUI();
-            } else if (event.data?.command === 'bridgeResult') {
-                aimaxBridgeOnResult(event.data);
-            } else if (event.data?.command === 'reloadFrame') {
-                reload();
-            } else if (event.data?.command === 'saveEditResult') {
-                applySaveResult(event.data);
             } else if (event.data?.command === 'presentFile' && event.data.url) {
                 vscode.postMessage({ command: 'presentFile', url: event.data.url });
             } else if (event.data?.command === 'openExternal' && event.data.url) {
@@ -3936,7 +4237,12 @@ function startHttpServer(workspaceFolder: string) {
             const upstreamHeaders: { [k: string]: string | string[] | undefined } = { ...req.headers };
             delete upstreamHeaders['host'];
             delete upstreamHeaders['referer'];
-            delete upstreamHeaders['origin'];
+            // Origin: if the browser sent one (POST, cross-origin fetch), present it
+            // as the upstream's own origin. Dropping it entirely broke apps that
+            // require Origin === "http://" + Host on writes (e.g. miniMe Now → 403).
+            if (upstreamHeaders['origin'] !== undefined) {
+                upstreamHeaders['origin'] = `http://127.0.0.1:${targetPort}`;
+            }
             delete upstreamHeaders['accept-encoding']; // request identity so we can inject
 
             const proxyReq = http.request({
@@ -3982,6 +4288,15 @@ function startHttpServer(workspaceFolder: string) {
                 // strict CSP (e.g. Streamlit). Affects only proxied HTML.
                 delete outHeaders['content-security-policy'];
                 delete outHeaders['content-security-policy-report-only'];
+                // Strip X-Frame-Options too: the viewer always renders pages in an
+                // iframe, so DENY/SAMEORIGIN from the upstream app (e.g. miniMe Now)
+                // would leave a blank panel even after frame-ancestors is gone.
+                delete outHeaders['x-frame-options'];
+                // Strip Referrer-Policy: root-relative assets (/style.css, /api/x)
+                // reach AIMax's own server and are routed back through the proxy
+                // by the Referer fallback below. With "no-referrer" the browser
+                // sends no Referer, so they 404 and the page loads without CSS/JS.
+                delete outHeaders['referrer-policy'];
                 // Same reason as static .html: the iframe caches the injected
                 // client, so force a refetch to keep edit/annotation logic fresh.
                 delete outHeaders['etag'];
@@ -4025,7 +4340,9 @@ function startHttpServer(workspaceFolder: string) {
         const aimaxOwnedPaths = new Set(['/api/artifacts', '/api/apps', '/api/identity', '/api/ports']);
         const urlPathOnly = url.split('?')[0];
         if (refMatch && !url.startsWith('/__proxy__/') && !url.startsWith('/__') && !aimaxOwnedPaths.has(urlPathOnly)) {
-            res.writeHead(302, {
+            // 307, not 302: a 302 turns a POST into a GET and drops its body,
+            // so app writes (POST /api/refresh) would hit the wrong handler.
+            res.writeHead(307, {
                 'Location': `/__proxy__/${refMatch[1]}${url}`,
                 ...acao
             });
@@ -4067,7 +4384,9 @@ function startHttpServer(workspaceFolder: string) {
                     const status = result.ok ? 200 : (result.error === 'Empty prompt' ? 400 : (isTimeout ? 504 : 500));
                     res.writeHead(status, headers);
                     res.end(JSON.stringify(result));
-                }, { allowEdits, readOnly });
+                    // The calling page is the one in the Referer: that is what an
+                    // edit run may change (with the files it loads), nothing else.
+                }, { allowEdits, readOnly, editPages: allowEdits ? bridgePagesFromUrls([req.headers.referer]) : [] });
             });
             return;
         }
@@ -4451,7 +4770,8 @@ function httpUrlToWorkspacePath(url: string): string | null {
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
         if (!workspaceFolder) return null;
         const relPath = decodeURIComponent(u.pathname.replace(/^\//, ''));
-        return path.join(workspaceFolder, relPath);
+        const abs = path.join(workspaceFolder, relPath);
+        return isInsideFolder(abs, workspaceFolder) ? abs : null;
     } catch {
         return null;
     }
@@ -4679,6 +4999,7 @@ function openArtifactsHome(workspaceFolder: string, homePage: string = 'Artifact
         console.log('[AIMax] Home page not found:', indexPath);
         return;
     }
+    homePanelFile = indexPath;
 
     console.log('[AIMax] Opening home page:', indexPath);
 
@@ -4725,7 +5046,7 @@ function openArtifactsHome(workspaceFolder: string, homePage: string = 'Artifact
                     openInBrowser(url);
                 } else {
                     // External URLs - open in system browser
-                    vscode.env.openExternal(vscode.Uri.parse(url));
+                    openExternalFromPage(url);
                 }
             } else if (message.command === 'navigateLocal') {
                 // Relative links from the home page resolve against the WORKSPACE
@@ -4754,13 +5075,14 @@ function openArtifactsHome(workspaceFolder: string, homePage: string = 'Artifact
                 const presenterUrl = `http://127.0.0.1:${serverPort}/__presenter#${message.url}`;
                 vscode.env.openExternal(vscode.Uri.parse(presenterUrl));
             } else if (message.command === 'openExternal' && message.url) {
-                vscode.env.openExternal(vscode.Uri.parse(message.url));
+                openExternalFromPage(message.url);
             } else if (message.command === 'claudeBridge') {
                 handleClaudeBridge(message.mode, (message.prompt || '').trim(), (result) => {
                     if (homePanel) {
                         homePanel.webview.postMessage({ command: 'bridgeResult', ...result });
                     }
-                }, { allowEdits: !!message.allowEdits });
+                    // The Home Panel shows one file, known here: that is the page.
+                }, { allowEdits: !!message.allowEdits, editPages: homePanelFile ? [homePanelFile] : [] });
             } else if (message.command === 'saveEdit') {
                 handleSaveEdit(message, homePanel);
             }
@@ -5050,7 +5372,7 @@ function wrapWithToolbarAndLinkHandler(html: string, title: string, faviconUri: 
     `;
 
     const toolbar = `
-    <div class="aimax-toolbar" data-aimax-overlay="1">
+    <div class="aimax-toolbar" data-aimax-overlay="1" data-aimax-chrome="1">
         <img src="${faviconUri}" class="aimax-brand-icon" onclick="goHome()" alt="AI, MAX" title="Home" />
         <button class="aimax-nav-btn" id="backBtn" onclick="goBack()" title="Back" disabled>←</button>
         <button class="aimax-nav-btn" id="fwdBtn" onclick="goForward()" title="Forward" disabled>→</button>
@@ -5074,7 +5396,7 @@ function wrapWithToolbarAndLinkHandler(html: string, title: string, faviconUri: 
             <svg width="14" height="14" viewBox="0 0 24 24" fill="#d97757" aria-hidden="true"><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>
         </button>
     </div>
-    <div class="aimax-annot-window" id="aimaxAnnotWindow" data-aimax-overlay="1">
+    <div class="aimax-annot-window" id="aimaxAnnotWindow" data-aimax-overlay="1" data-aimax-chrome="1">
         <div class="aimax-annot-header">
             <strong id="aimaxAnnotCount">Annotations (0)</strong>
             <span class="submode-group aimax-comment-only" id="aimaxAnnotSubmodes">
@@ -5354,6 +5676,7 @@ function wrapWithToolbarAndLinkHandler(html: string, title: string, faviconUri: 
         function aimaxTriggerSave() {
             if (aimaxPendingEdits.length === 0 && aimaxPendingLayout.length === 0) return;
             aimaxSaveBtn.disabled = true;
+            aimaxShowSaveReport('');
             vscode.postMessage({
                 command: 'saveEdit',
                 filePath: aimaxKnownFilePath,
@@ -5363,7 +5686,8 @@ function wrapWithToolbarAndLinkHandler(html: string, title: string, faviconUri: 
                     newText: e.newText,
                     selector: e.selector,
                     occurrenceIndex: e.occurrenceIndex,
-                    outerHTML: e.outerHTML
+                    outerHTML: e.outerHTML,
+                    element: e.element
                 })),
                 layout: aimaxPendingLayout.map(l => ({
                     n: l.n,
@@ -5373,23 +5697,63 @@ function wrapWithToolbarAndLinkHandler(html: string, title: string, faviconUri: 
             });
         }
 
+        // Same report as the Browser Panel's showSaveReport / saveReportText.
+        function aimaxShowSaveReport(text) {
+            const box = document.getElementById('aimaxAnnotResponse');
+            if (!box) return;
+            box.textContent = text;
+            box.style.display = text ? 'block' : 'none';
+        }
+
+        function aimaxSaveReportText(applied, claude, failed, edits) {
+            const out = [];
+            const quote = (t) => '"' + String(t || '').trim().slice(0, 60) + (String(t || '').trim().length > 60 ? '…' : '') + '"';
+            if (applied.length) out.push('Saved to the file: ' + applied.length + (applied.length === 1 ? ' edit.' : ' edits.'));
+            if (claude.length) {
+                out.push('Sent to Claude Code: ' + claude.length + (claude.length === 1 ? ' edit' : ' edits') +
+                    ' whose text is not in the file (generated by the page) or not unique. One request, pre-filled in the Claude Code panel and on the clipboard:');
+                claude.forEach(n => {
+                    const e = edits.find(x => x.n === n);
+                    if (e) out.push('  ' + quote(e.oldText) + ' → ' + quote(e.newText));
+                });
+            }
+            if (failed.length) {
+                out.push('Not saved: ' + failed.length + (failed.length === 1 ? ' change.' : ' changes.'));
+                failed.forEach(f => out.push('  ' + f.reason));
+            }
+            return out.join('\\n');
+        }
+
         function aimaxApplySaveResult(payload) {
             const applied = payload.applied || [];
             const failed = payload.failed || [];
+            const claude = payload.claude || [];
+            const sentEdits = aimaxPendingEdits.slice();
             applied.forEach(n => {
                 window.postMessage({ type: 'edit:result', n: n, ok: true }, '*');
+            });
+            claude.forEach(n => {
+                window.postMessage({ type: 'edit:result', n: n, ok: false, state: 'claude', toast: 'Not in the file: sent to Claude Code' }, '*');
             });
             failed.forEach(f => {
                 window.postMessage({ type: 'edit:result', n: f.n, ok: false, toast: f.reason }, '*');
             });
-            aimaxPendingEdits = aimaxPendingEdits.filter(e => !applied.includes(e.n));
+            aimaxPendingEdits = aimaxPendingEdits.filter(e => !applied.includes(e.n) && !claude.includes(e.n));
             aimaxPendingLayout = aimaxPendingLayout.filter(l => !applied.includes(l.n));
             aimaxUpdateSaveUI();
-            const txt = (failed.length === 0)
-                ? ('✓ ' + applied.length + ' saved')
-                : (applied.length + ' saved · ' + failed.length + ' failed');
-            aimaxAnnotCount.textContent = txt;
+            const parts = [(failed.length === 0 && claude.length === 0 ? '✓ ' : '') + applied.length + ' saved'];
+            if (claude.length) parts.push(claude.length + ' → Claude');
+            if (failed.length) parts.push(failed.length + ' failed');
+            aimaxAnnotCount.textContent = parts.join(' · ');
+            aimaxShowSaveReport(aimaxSaveReportText(applied, claude, failed, sentEdits));
             setTimeout(() => { aimaxSyncToggleUI(); }, 1800);
+        }
+
+        function aimaxApplyEditClaudeResult(payload) {
+            if (payload.ok) return;
+            const box = document.getElementById('aimaxAnnotResponse');
+            const prev = box ? box.textContent : '';
+            aimaxShowSaveReport((prev ? prev + '\\n' : '') + 'Could not open Claude Code: ' + (payload.error || 'unknown error') + '. The request is on the clipboard: paste it into Claude Code.');
         }
 
         function aimaxRefreshEditAvailability() {
@@ -5578,7 +5942,25 @@ function wrapWithToolbarAndLinkHandler(html: string, title: string, faviconUri: 
 
         const aimaxKnownFilePath = ${JSON.stringify(filePath)};
 
+        // Who may talk to this listener (frame-guard.ts). The artifact shares
+        // this document, so the injected client posts from \`window\` itself;
+        // the extension's results come with this document's origin. Any frame
+        // the artifact embeds (an external site, a widget) gets null.
+        ${MESSAGE_SENDER_JS}
+
         window.addEventListener('message', (event) => {
+            const from = aimaxMessageSender(event, window, [window.origin], window.origin);
+            if (from === 'host') {
+                if (event.data?.command === 'bridgeResult') {
+                    aimaxOnBridgeResult(event.data);
+                } else if (event.data?.command === 'saveEditResult') {
+                    aimaxApplySaveResult(event.data);
+                } else if (event.data?.command === 'editClaudeResult') {
+                    aimaxApplyEditClaudeResult(event.data);
+                }
+                return;
+            }
+            if (from !== 'page') return;
             if (event.data?.type === 'annot:add') {
                 const data = aimaxKnownFilePath ? { ...event.data, href: aimaxKnownFilePath } : event.data;
                 aimaxAnnotations.push(data);
@@ -5594,7 +5976,8 @@ function wrapWithToolbarAndLinkHandler(html: string, title: string, faviconUri: 
                     occurrenceIndex: event.data.occurrenceIndex,
                     outerHTML: event.data.outerHTML,
                     href: aimaxKnownFilePath,
-                    notes: !!event.data.notes
+                    notes: !!event.data.notes,
+                    element: event.data.element
                 });
                 aimaxUpdateSaveUI();
             } else if (event.data?.type === 'edit:notes-state') {
@@ -5627,10 +6010,6 @@ function wrapWithToolbarAndLinkHandler(html: string, title: string, faviconUri: 
                 // Same document as the injected client here, so this is the
                 // client handing us the page selection to put on the clipboard.
                 vscode.postMessage({ command: 'copyToClipboard', text: event.data.text });
-            } else if (event.data?.command === 'bridgeResult') {
-                aimaxOnBridgeResult(event.data);
-            } else if (event.data?.command === 'saveEditResult') {
-                aimaxApplySaveResult(event.data);
             }
         });
 
@@ -5645,6 +6024,10 @@ function wrapWithToolbarAndLinkHandler(html: string, title: string, faviconUri: 
     const csp = generateCSP();
     const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
     let result = html.replace('</head>', cspMeta + toolbarStyles + '</head>');
+    // The edit input guard goes first, ahead of the artifact's own scripts
+    // (see INPUT_GUARD_JS). Here chrome and artifact share one document, so the
+    // toolbar and the panel carry data-aimax-chrome and the guard lets them be.
+    result = injectAtStart(result, `<script>${INPUT_GUARD_JS}</script>`);
 
     // Wrap body content with toolbar and wrapper
     result = result.replace(/<body([^>]*)>/, `<body$1>${toolbar}<div class="aimax-content-wrapper">`);

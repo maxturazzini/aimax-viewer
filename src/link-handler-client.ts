@@ -6,6 +6,8 @@
 //
 // Routing (works on the resolved absolute URL, not the raw attribute):
 //   - vscode:/obsidian:/mailto:/tel:                       -> 'openExternal'
+//     (the host opens only http/https/mailto from a page: the others are
+//      refused with a warning, see openExternalFromPage / frame-guard.ts)
 //   - http(s) same-origin, plain click                     -> NOT intercepted
 //     (iframe navigates in place — also covers target="_blank" by default,
 //      because the user UX is "show the next view here, not in a new pane")
