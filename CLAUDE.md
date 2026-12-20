@@ -53,6 +53,17 @@ src/
 
 4. **Markdown Processing**: Uses placeholder technique (`<!--CODEBLOCK-->`) to protect code blocks during regex processing
 
+### The server gate
+
+Every request goes through `checkRequest` in [server-guard.ts](src/server-guard.ts)
+before routing: `Host` must be `127.0.0.1:<port>` or `localhost:<port>`, and an
+`Origin`, when present, must be the server's own or `vscode-webview://…`.
+CORS is that origin echoed back through the per-request `acao` object: a new
+response spreads `...acao`, never writes its own `Access-Control-Allow-Origin`.
+`POST /__claude` also needs `aimaxViewer.bridge.httpEndpoint` (default off).
+Resolved paths are checked with `isInsideFolder(abs, root)`, never a bare
+`startsWith(root)`. Test: `tests/server-guard/server-guard.test.js`.
+
 ### Direct Save to Served Files (in-place edit mechanism)
 
 The viewer can **write edits straight back to the source file on disk** for any
@@ -260,6 +271,7 @@ All settings under `aimaxViewer.*`:
 - `browser.folders` - Array of `{label, path}` for artifact locations
 - `browser.layout` - top (dropdown) or sidebar (TreeView)
 - `csp.mode` - strict/permissive/custom for Content Security Policy
+- `bridge.httpEndpoint` - whether `POST /__claude` answers (default: off)
 
 ## AI Agent Integration
 

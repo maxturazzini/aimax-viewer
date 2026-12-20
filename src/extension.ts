@@ -7,6 +7,7 @@ import { execFile, execFileSync, spawn } from 'child_process';
 import { parseMarkdown, wrapMarkdownHtml, extractFrontmatter } from './markdown-parser';
 import { ANNOTATION_CLIENT_JS, injectAnnotationClient } from './annotation-client';
 import { injectLinkHandler } from './link-handler-client';
+import { checkRequest, isInsideFolder } from './server-guard';
 import { ArtifactsTreeProvider, ArtifactsWebviewProvider, ArtifactItem, FolderConfig } from './treeview-provider';
 import { RecentsWebviewProvider } from './recents-provider';
 import { AppsManager } from './apps-manager';
@@ -996,7 +997,7 @@ function filePathToWorkspacePath(filePath: string): { absolute: string; relative
     if (!ws) return null;
     if (!filePath) return null;
     const abs = path.resolve(filePath);
-    if (!abs.startsWith(ws)) return null;
+    if (!isInsideFolder(abs, ws)) return null;
     if (!abs.toLowerCase().endsWith('.html')) return null;
     if (!fs.existsSync(abs)) return null;
     return { absolute: abs, relative: path.relative(ws, abs) };
@@ -1061,6 +1062,12 @@ const editBackupOnce = new Set<string>();
 // on the next edit without reloading the window.
 function backupsEnabled(): boolean {
     return vscode.workspace.getConfiguration('aimaxViewer').get<boolean>('edit.backupBeforeSave', false);
+}
+
+// Whether POST /__claude answers. Off by default: turned on per workspace whose
+// artifacts use the bridge. Read per request, so no reload is needed.
+function bridgeHttpEnabled(): boolean {
+    return vscode.workspace.getConfiguration('aimaxViewer').get<boolean>('bridge.httpEndpoint', false);
 }
 
 // Writes the one-per-session .bak for `absolutePath`. No-op when backups are
@@ -1565,7 +1572,7 @@ function handleSaveEdit(message: any, panel: vscode.WebviewPanel | undefined): v
         return;
     }
     const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!ws || !target.absolute.startsWith(ws)) {
+    if (!ws || !isInsideFolder(target.absolute, ws)) {
         panel.webview.postMessage({
             command: 'saveEditResult',
             applied: [],
@@ -3043,8 +3050,8 @@ function getBrowserHtml(url: string, title: string, faviconUri: string, showDrop
         // the raw HTML and counting <section> tags. Webview-iframe is always
         // cross-origin (vscode-webview:// vs http://127.0.0.1:port), so
         // frame.contentDocument is blocked. This works because our local
-        // server sets Access-Control-Allow-Origin: * and the CSP allows
-        // connect-src http://127.0.0.1:*.
+        // server grants CORS to vscode-webview:// origins (server-guard.ts)
+        // and the CSP allows connect-src http://127.0.0.1:*.
         let _detectToken = 0;
         function detectDeckByFetch(url) {
             const presentItem = document.getElementById('presentMenuItem');
@@ -3864,6 +3871,21 @@ function startHttpServer(workspaceFolder: string) {
     httpServer = http.createServer((req, res) => {
         const url = req.url || '/';
 
+        // Every request passes the gate first (server-guard.ts). The port is
+        // the one this connection arrived on.
+        const guard = checkRequest(req.headers, req.socket.localPort || serverPort);
+        if (!guard.ok) {
+            res.writeHead(guard.status, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end(guard.reason);
+            return;
+        }
+        // CORS is granted only to the origin the gate accepted, echoed back;
+        // requests without Origin don't need it. Vary on every response so a
+        // cached copy fetched one way is never replayed to the other.
+        const acao: Record<string, string> = guard.corsOrigin
+            ? { 'Access-Control-Allow-Origin': guard.corsOrigin, 'Vary': 'Origin' }
+            : { 'Vary': 'Origin' };
+
         // API endpoint: list artifact files from all configured folders
         if (url === '/api/artifacts') {
             const config = getConfig();
@@ -3882,11 +3904,11 @@ function startHttpServer(workspaceFolder: string) {
                 const allFiles = results.flat().sort((a, b) => b.modified - a.modified);
                 res.writeHead(200, {
                     'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
+                    ...acao
                 });
                 res.end(JSON.stringify(allFiles));
             }).catch(() => {
-                res.writeHead(500, { 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(500, { ...acao });
                 res.end(JSON.stringify({ error: 'Failed to list artifacts' }));
             });
             return;
@@ -3895,7 +3917,7 @@ function startHttpServer(workspaceFolder: string) {
         // Handle CORS preflight requests
         if (req.method === 'OPTIONS') {
             res.writeHead(200, {
-                'Access-Control-Allow-Origin': '*',
+                ...acao,
                 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
                 'Access-Control-Allow-Headers': 'Content-Type'
             });
@@ -3931,7 +3953,12 @@ function startHttpServer(workspaceFolder: string) {
                 delete outHeaders['content-length'];
                 delete outHeaders['transfer-encoding'];
                 delete outHeaders['content-encoding'];
-                outHeaders['access-control-allow-origin'] = '*';
+                // The upstream's CORS answer is replaced by ours (accepted origin only).
+                delete outHeaders['access-control-allow-origin'];
+                if (guard.corsOrigin) {
+                    outHeaders['access-control-allow-origin'] = guard.corsOrigin;
+                }
+                outHeaders['vary'] = outHeaders['vary'] ? `${outHeaders['vary']}, Origin` : 'Origin';
 
                 // Rewrite Location on redirects to stay inside the proxy
                 if (proxyRes.headers.location) {
@@ -3979,7 +4006,7 @@ function startHttpServer(workspaceFolder: string) {
                 });
             });
             proxyReq.on('error', (err) => {
-                res.writeHead(502, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(502, { 'Content-Type': 'text/plain', ...acao });
                 res.end(`Proxy error: cannot reach 127.0.0.1:${targetPort} (${err.message})`);
             });
             req.pipe(proxyReq);
@@ -4000,7 +4027,7 @@ function startHttpServer(workspaceFolder: string) {
         if (refMatch && !url.startsWith('/__proxy__/') && !url.startsWith('/__') && !aimaxOwnedPaths.has(urlPathOnly)) {
             res.writeHead(302, {
                 'Location': `/__proxy__/${refMatch[1]}${url}`,
-                'Access-Control-Allow-Origin': '*'
+                ...acao
             });
             res.end();
             return;
@@ -4008,6 +4035,13 @@ function startHttpServer(workspaceFolder: string) {
 
         // API endpoint: send prompt to Claude Code (supports modes: terminal, vscode, print, copy)
         if (url === '/__claude' && req.method === 'POST') {
+            // HTTP entry point only: the toolbar's Bridge menu and annotation Run
+            // reach handleClaudeBridge by postMessage.
+            if (!bridgeHttpEnabled()) {
+                res.writeHead(403, { 'Content-Type': 'application/json', ...acao });
+                res.end(JSON.stringify({ ok: false, error: 'Claude Bridge HTTP endpoint is off (aimaxViewer.bridge.httpEndpoint)' }));
+                return;
+            }
             let body = '';
             req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
             req.on('end', () => {
@@ -4027,7 +4061,7 @@ function startHttpServer(workspaceFolder: string) {
                     prompt = raw;
                 }
 
-                const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' };
+                const headers: Record<string, string> = { 'Content-Type': 'application/json', ...acao };
                 handleClaudeBridge(mode, prompt, (result) => {
                     const isTimeout = typeof result.error === 'string' && result.error.startsWith('Timeout');
                     const status = result.ok ? 200 : (result.error === 'Empty prompt' ? 400 : (isTimeout ? 504 : 500));
@@ -4046,7 +4080,7 @@ function startHttpServer(workspaceFolder: string) {
             let body = '';
             req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
             req.on('end', () => {
-                const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' };
+                const headers: Record<string, string> = { 'Content-Type': 'application/json', ...acao };
                 let parsed: any;
                 try { parsed = JSON.parse(body); } catch {
                     res.writeHead(400, headers);
@@ -4082,7 +4116,7 @@ function startHttpServer(workspaceFolder: string) {
             let body = '';
             req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
             req.on('end', () => {
-                const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' };
+                const headers: Record<string, string> = { 'Content-Type': 'application/json', ...acao };
                 let parsed: any;
                 try { parsed = JSON.parse(body); } catch {
                     res.writeHead(400, headers);
@@ -4120,7 +4154,7 @@ function startHttpServer(workspaceFolder: string) {
             let body = '';
             req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
             req.on('end', () => {
-                const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' };
+                const headers: Record<string, string> = { 'Content-Type': 'application/json', ...acao };
                 let parsed: any;
                 try { parsed = JSON.parse(body); } catch {
                     res.writeHead(400, headers);
@@ -4168,15 +4202,15 @@ function startHttpServer(workspaceFolder: string) {
         // API endpoint: list apps with status
         if (url === '/api/apps') {
             if (!appsManager) {
-                res.writeHead(503, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(503, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ error: 'Apps Manager not enabled' }));
                 return;
             }
             appsManager.getStatus().then(statuses => {
-                res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(200, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify(statuses));
             }).catch((err) => {
-                res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(500, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ error: err.message }));
             });
             return;
@@ -4199,15 +4233,15 @@ function startHttpServer(workspaceFolder: string) {
         // API endpoint: list ports in use
         if (url === '/api/ports') {
             if (!appsManager) {
-                res.writeHead(503, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(503, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ error: 'Apps Manager not enabled' }));
                 return;
             }
             appsManager.getPortsInUse().then(ports => {
-                res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(200, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify(ports));
             }).catch((err) => {
-                res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(500, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ error: err.message }));
             });
             return;
@@ -4218,16 +4252,16 @@ function startHttpServer(workspaceFolder: string) {
         if (req.method === 'POST' && startMatch) {
             const appId = decodeURIComponent(startMatch[1]);
             if (!appsManager) {
-                res.writeHead(503, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(503, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ error: 'Apps Manager not enabled' }));
                 return;
             }
             appsManager.startApp(appId).then(success => {
-                res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(200, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ success }));
                 appsTreeProvider?.refresh();
             }).catch((err) => {
-                res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(500, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ error: err.message }));
             });
             return;
@@ -4238,16 +4272,16 @@ function startHttpServer(workspaceFolder: string) {
         if (req.method === 'POST' && stopMatch) {
             const appId = decodeURIComponent(stopMatch[1]);
             if (!appsManager) {
-                res.writeHead(503, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(503, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ error: 'Apps Manager not enabled' }));
                 return;
             }
             appsManager.stopApp(appId).then(success => {
-                res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(200, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ success }));
                 appsTreeProvider?.refresh();
             }).catch((err) => {
-                res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(500, { 'Content-Type': 'application/json', ...acao });
                 res.end(JSON.stringify({ error: err.message }));
             });
             return;
@@ -4260,11 +4294,11 @@ function startHttpServer(workspaceFolder: string) {
                 const data = fs.readFileSync(presenterPath);
                 res.writeHead(200, {
                     'Content-Type': 'text/html; charset=utf-8',
-                    'Access-Control-Allow-Origin': '*'
+                    ...acao
                 });
                 res.end(data);
             } else {
-                res.writeHead(404, { 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(404, { ...acao });
                 res.end('Presenter not found');
             }
             return;
@@ -4296,7 +4330,7 @@ function startHttpServer(workspaceFolder: string) {
         if (url === '/' || url === '') {
             res.writeHead(302, {
                 'Location': '/Artifacts/index.html',
-                'Access-Control-Allow-Origin': '*'
+                ...acao
             });
             res.end();
             return;
@@ -4311,7 +4345,7 @@ function startHttpServer(workspaceFolder: string) {
         const filePath = path.join(workspaceFolder, decodeURIComponent(pathPart));
 
         // Security: only serve files within workspace
-        if (!filePath.startsWith(workspaceFolder)) {
+        if (!isInsideFolder(filePath, workspaceFolder)) {
             res.writeHead(403);
             res.end('Forbidden');
             return;
@@ -4319,7 +4353,7 @@ function startHttpServer(workspaceFolder: string) {
 
         // Check if file exists
         if (!fs.existsSync(filePath)) {
-            res.writeHead(404, { 'Access-Control-Allow-Origin': '*' });
+            res.writeHead(404, { ...acao });
             res.end('Not found');
             return;
         }
@@ -4333,7 +4367,7 @@ function startHttpServer(workspaceFolder: string) {
                 if (isRaw) {
                     res.writeHead(200, {
                         'Content-Type': 'text/plain; charset=utf-8',
-                        'Access-Control-Allow-Origin': '*'
+                        ...acao
                     });
                     res.end(rawContent);
                     return;
@@ -4343,12 +4377,12 @@ function startHttpServer(workspaceFolder: string) {
                 const html = injectLinkHandler(injectAnnotationClient(wrapMarkdownHtml(parseMarkdown(content), title, metadata)));
                 res.writeHead(200, {
                     'Content-Type': 'text/html; charset=utf-8',
-                    'Access-Control-Allow-Origin': '*',
+                    ...acao,
                     'Cache-Control': 'no-store, no-cache, must-revalidate'
                 });
                 res.end(html);
             } catch (err) {
-                res.writeHead(500, { 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(500, { ...acao });
                 res.end('Error processing markdown');
             }
             return;
@@ -4357,7 +4391,7 @@ function startHttpServer(workspaceFolder: string) {
         // Serve other files normally
         fs.readFile(filePath, (err, data) => {
             if (err) {
-                res.writeHead(404, { 'Access-Control-Allow-Origin': '*' });
+                res.writeHead(404, { ...acao });
                 res.end('Not found');
                 return;
             }
@@ -4365,7 +4399,7 @@ function startHttpServer(workspaceFolder: string) {
             const contentType = mimeTypes[ext] || 'application/octet-stream';
             const headers: { [k: string]: string } = {
                 'Content-Type': contentType,
-                'Access-Control-Allow-Origin': '*',
+                ...acao,
                 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
                 'Access-Control-Allow-Headers': 'Content-Type'
             };
@@ -4701,7 +4735,7 @@ function openArtifactsHome(workspaceFolder: string, homePage: string = 'Artifact
                 const rel = String(message.path || '').replace(/^\/+/, '');
                 const filePath = path.resolve(workspaceFolder, rel);
                 // The path comes from page content: keep it inside the workspace.
-                if (filePath.startsWith(workspaceFolder) && fs.existsSync(filePath)) {
+                if (isInsideFolder(filePath, workspaceFolder) && fs.existsSync(filePath)) {
                     const httpUrl = getHttpUrl(filePath, workspaceFolder);
                     openInBrowser(httpUrl);
                 } else {

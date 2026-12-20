@@ -79,7 +79,8 @@ Default to `false` for fast Q&A. Set `allowEdits: true` only when the user expli
 
 - The artifact is served by the same HTTP server, so `/__claude` is a **relative URL** — no need for `http://127.0.0.1:port`, just use `fetch('/__claude', ...)`.
 - The `print` mode budget is **60s** by default (chat) or **5 min** with `allowEdits: true` (agent). Always show a loading state. Errors surface as `{ok: false, error: "Timeout (Ns)"}` (HTTP 504) or `{ok: false, error: stderr}`.
-- All responses are JSON with `Access-Control-Allow-Origin: *`.
+- Only the server's own pages may call it: the server refuses (403) any request whose `Origin` is another site, another local port or another AIMax window, so the artifact must be opened through AIMax Viewer, not from `file://` or a different server. Responses are JSON.
+- The endpoint is **off by default**: it answers only in workspaces with `"aimaxViewer.bridge.httpEndpoint": true` in their settings. Otherwise every call answers 403 `{ok: false, error: "Claude Bridge HTTP endpoint is off …"}`: show that error to the user, telling them which setting to turn on, rather than retrying.
 
 ## Embedded HTML snippet — Floating Action Panel
 

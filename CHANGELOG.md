@@ -4,6 +4,12 @@ All notable changes to the AIMax Viewer extension will be documented in this fil
 
 ## [Unreleased]
 
+### Security
+
+- **The local server only accepts requests from its own pages and from the viewer.** A request with another site's `Origin`, or with a `Host` other than `127.0.0.1`/`localhost` on the server's port, is refused; CORS is granted only to the accepted origin. Pages served by AIMax, apps shown through the proxy, the toolbar and the Home Panel work as before. A page on another local port can no longer call this server directly.
+- **New setting `aimaxViewer.bridge.httpEndpoint`, off by default.** `POST /__claude` answers only where it is on, so aimax-bridge artifacts need it in their workspace settings. The toolbar's Bridge menu and annotation Run don't use it.
+- **Workspace containment** no longer accepts a sibling folder whose name begins like the workspace's.
+
 ### Fixed: presenter thumbnails, hidden slides and the audience index
 
 - **Thumbnails no longer play the deck to reach their slide.** Each carousel and sorter tile painted slide 1 until the deck's `load` event, jumped to its slide, then glided on for about 700 ms: on a fullpage deck the presenter also sent `aimax-lesson-goto` to every preview, and the Academy bridge answers it with `scrollIntoView({behavior:'smooth'})`. A deck that scrolls is now moved by scrolling only; the goto goes only to a deck that does not scroll, i.e. one that navigates by script. Tiles stay hidden over their placeholder until they sit on their own slide, and land at DOMContentLoaded (2-5x before `load` on a 500 KB deck, measured), then once more at `load`.

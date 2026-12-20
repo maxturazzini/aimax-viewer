@@ -321,6 +321,11 @@
           "default": false,
           "description": "Write a <file>.bak next to a file before the first edit AIMax saves to it in each session. Off by default: saves are anchored replaces that refuse rather than overwrite when the source changed underneath, so the backup is usually just a sibling file (which in a synced folder syncs too). Turn it on to arm 'Restore file from backup' — with this off that command has nothing to restore."
         },
+        "aimaxViewer.bridge.httpEndpoint": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Answer `POST /__claude`, the Claude Bridge HTTP endpoint used by aimax-bridge artifacts and pages shown through the proxy. Off by default (the endpoint answers 403): turn it on in the workspaces whose artifacts use the bridge. The toolbar's Bridge menu and annotation Run don't use it. Read on every request: no reload needed."
+        },
         "aimaxViewer.webview.enableJavaScript": {
           "type": "boolean",
           "default": true,
